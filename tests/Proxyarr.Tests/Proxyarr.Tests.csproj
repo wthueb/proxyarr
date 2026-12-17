@@ -6,6 +6,7 @@
 
   <ItemGroup>
     <Using Include="Xunit" />
+    <Compile Include="../Support/SabnzbdTestStorage.cs" Link="Support/SabnzbdTestStorage.cs" />
   </ItemGroup>
 
   <ItemGroup>

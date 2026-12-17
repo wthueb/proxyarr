@@ -6,6 +6,7 @@
 
   <ItemGroup>
     <Using Include="Xunit" />
+    <Compile Include="../Support/SabnzbdTestStorage.cs" Link="Support/SabnzbdTestStorage.cs" />
   </ItemGroup>
 
   <ItemGroup>
@@ -13,6 +14,7 @@
     <PackageReference Include="Microsoft.NET.Test.Sdk" />
     <PackageReference Include="SSH.NET" PrivateAssets="all" />
     <PackageReference Include="Testcontainers" />
+    <PackageReference Include="WireMock.Net" />
     <PackageReference Include="xunit.runner.visualstudio" />
     <PackageReference Include="xunit.v3" />
   </ItemGroup>

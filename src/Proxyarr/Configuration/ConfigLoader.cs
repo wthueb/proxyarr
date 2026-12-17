@@ -143,6 +143,7 @@ public static partial class ConfigLoader
             }
 
             upstream.Url = upstream.Url.TrimEnd('/');
+            StagingPaths.Validate(type, upstream);
 
             if (upstream.PathMappings is null)
             {
@@ -251,12 +252,21 @@ public static partial class ConfigLoader
                 );
             }
 
+            if (type == "sabnzbd" && group is null)
+            {
+                throw new ConfigurationException(
+                    $"SABnzbd instance '{instance.Name}' requires a group; pass-through routing is not supported."
+                );
+            }
+
             resolved.Add(
                 new ClientInstanceConfig
                 {
                     Name = instance.Name,
                     Type = type,
                     Upstream = upstream.Url,
+                    UpstreamName = upstream.Name,
+                    Staging = upstream.Staging,
                     PathMappings = upstream.PathMappings,
                     Dedupe = group is null
                         ? null
@@ -270,7 +280,58 @@ public static partial class ConfigLoader
             );
         }
 
+        if (type == "sabnzbd")
+        {
+            ValidateSabnzbdUpstreams(upstreams.Values, resolved);
+        }
+
         return resolved;
+    }
+
+    private static void ValidateSabnzbdUpstreams(
+        IReadOnlyCollection<ClientUpstreamConfig> upstreams,
+        IReadOnlyCollection<ClientInstanceConfig> instances
+    )
+    {
+        foreach (var upstream in upstreams)
+        {
+            if (upstreams.Any(other => other.Name != upstream.Name && other.Url == upstream.Url))
+            {
+                throw new ConfigurationException(
+                    $"Staged SABnzbd upstream '{upstream.Name}' cannot have URL aliases; reference the same named upstream instead."
+                );
+            }
+
+            foreach (var other in upstreams.Where(other => other.Name != upstream.Name))
+            {
+                if (
+                    StagingPaths.Contains(upstream.Staging!.LocalRoot, other.Staging!.LocalRoot)
+                    || StagingPaths.Contains(other.Staging.LocalRoot, upstream.Staging.LocalRoot)
+                    || other.Staging.SourcePaths.Any(mapping =>
+                        StagingPaths.Contains(mapping.To, upstream.Staging.LocalRoot)
+                        || StagingPaths.Contains(upstream.Staging.LocalRoot, mapping.To)
+                    )
+                )
+                {
+                    throw new ConfigurationException(
+                        "Staging roots must not overlap other staging or source roots."
+                    );
+                }
+            }
+        }
+
+        if (
+            instances
+                .GroupBy(instance => instance.Dedupe!.Group)
+                .Any(group =>
+                    group.Select(instance => instance.UpstreamName).Distinct().Count() > 1
+                )
+        )
+        {
+            throw new ConfigurationException(
+                "A SABnzbd group cannot span upstreams; use separate groups."
+            );
+        }
     }
 
     private static void ValidateName(string type, string kind, string name)

@@ -1,10 +1,9 @@
 # proxyarr
 
-An HTTP proxy that sits between Radarr/Sonarr and your download clients. It exposes only
-the API endpoints the \*arr download client integrations actually use and passes them through,
-untouched, to a configured qBittorrent or SABnzbd instance. Optionally, it can
-[deduplicate downloads](#cross-instance-deduplication) so several \*arr instances sharing one
-client download each release only once.
+An HTTP proxy that sits between Radarr/Sonarr and your download clients. It exposes only the API
+endpoints those integrations use. [Cross-instance deduplication](#cross-instance-deduplication)
+and [isolated import paths](#isolated-sabnzbd-import-paths) are required for SABnzbd.
+qBittorrent supports both deduplicated and pass-through routing.
 
 **Supported versions**
 
@@ -37,9 +36,9 @@ Each client type has an *adapter* that declares an explicit allow-list of endpoi
 (`src/Proxyarr/Clients/*/`). Anything not declared returns 404 (and logs a warning naming
 the request), unknown SABnzbd `mode`s return 400, and destructive/administrative endpoints
 (`app/setPreferences`, `mode=shutdown`, ...) are never forwarded. Requests, headers, cookies
-(qBittorrent's `SID` session), bodies (including `.torrent`/`.nzb` uploads), and responses stream
-through via [YARP](https://microsoft.github.io/reverse-proxy/)'s forwarder. Responses are unchanged
-unless deduplication or an upstream `path_mappings` entry explicitly transforms them.
+and responses stream through via [YARP](https://microsoft.github.io/reverse-proxy/)'s forwarder.
+The adapters transform requests and responses for deduplication, staging, and configured path
+mappings.
 
 ### Proxied endpoints
 
@@ -99,20 +98,30 @@ clients:
     upstreams:
       - name: main
         url: http://localhost:8085/sabnzbd # include SABnzbd's URL base
+        staging:
+          local_root: /data/sab/.proxyarr-staging
+          reported_root: /proxyarr/sab-main
+          source_paths:
+            - from: /downloads/completed
+              to: /data/sab/completed
+    groups:
+      - name: radarr
     instances:
       - name: radarr # served at /sabnzbd/radarr
         upstream: main
+        group: radarr
 ```
 
 Each client type has three named sections:
 
 - `upstreams` defines reusable connections to real download clients.
 - `groups` defines dedupe boundaries and the real upstream category for each boundary.
-- `instances` defines the URL Base names and references an upstream plus, optionally, a group.
+- `instances` defines the URL Base names and references an upstream and a group.
 
-Referencing a group enables dedupe; omitting `group` makes an instance a pass-through. Names are
-unique within their section and client type, so `radarr` can be used under both `qbittorrent` and
-`sabnzbd`. Unknown keys, invalid references, duplicate names, and malformed URLs fail at startup.
+Every SABnzbd upstream requires `staging` and every SABnzbd instance requires a `group`.
+qBittorrent instances can omit `group` for pass-through. Names are unique within their section
+and client type, so `radarr` can be used under both `qbittorrent` and `sabnzbd`. Unknown keys,
+invalid references, duplicate names, and malformed URLs fail at startup.
 
 ### Reported path mappings
 
@@ -121,8 +130,8 @@ not include its port, URL Base, type, or Proxyarr instance name. Consequently, t
 behind one Proxyarr host are ambiguous when both report `/downloads/Movie` but the files live at
 different locations.
 
-Configure `path_mappings` on each named upstream to give its returned paths a unique synthetic
-namespace:
+Configure `path_mappings` on a named qBittorrent upstream to give its returned paths a unique
+synthetic namespace:
 
 ```yaml
 clients:
@@ -137,16 +146,6 @@ clients:
       - name: radarr-a
         upstream: seedbox-a
 
-  sabnzbd:
-    upstreams:
-      - name: seedbox-b
-        url: http://sab-b:8080
-        path_mappings:
-          - from: /downloads
-            to: /proxyarr/sab-b
-    instances:
-      - name: radarr-b
-        upstream: seedbox-b
 ```
 
 Then add non-conflicting remote path mappings in each *arr:
@@ -154,7 +153,6 @@ Then add non-conflicting remote path mappings in each *arr:
 | Host | Remote Path | Local Path |
 | --- | --- | --- |
 | `proxy` | `/proxyarr/qbit-a` | `/mnt/seedbox-a/qbit` |
-| `proxy` | `/proxyarr/sab-b` | `/mnt/seedbox-b/sab` |
 
 `from` and `to` must be absolute paths. Rewrites match complete path segments, preserve the suffix,
 and use the longest matching `from` prefix, so a specific mapping may override a broader one.
@@ -163,9 +161,8 @@ and `to` use different styles. Every Proxyarr instance referencing the upstream 
 mappings, and rewriting works with or without deduplication.
 
 Proxyarr rewrites the qBittorrent paths used by *arr in preferences, torrent info/properties, and
-categories. For SABnzbd it rewrites the complete directory from config/full status, absolute
-category directories, and queue/history `storage` paths. This only changes API responses; it does
-not mount or copy files, so each *arr must still be able to access every configured local path.
+categories. This only changes API responses; each *arr must still be able to access the mapped
+paths. SABnzbd paths come from its [staging configuration](#isolated-sabnzbd-import-paths) instead.
 
 ## Cross-instance deduplication
 
@@ -174,8 +171,8 @@ grab the same release, qBittorrent's one-category-per-torrent model means whiche
 "owns" the torrent and the other's download vanishes, and SABnzbd downloads the same NZB twice.
 
 Assign instances to a named group and proxyarr makes those instances **share one download**.
-Deduplication is opt-in: an instance without `group` is a byte-identical pass-through unless its
-upstream explicitly configures `path_mappings`.
+Deduplication is required for SABnzbd and opt-in for qBittorrent. A qBittorrent instance without
+`group` is a pass-through unless its upstream explicitly configures `path_mappings`.
 
 ```yaml
 database: /config/proxyarr.db # optional; defaults to proxyarr.db next to the config
@@ -208,6 +205,12 @@ clients:
     upstreams:
       - name: main
         url: http://sab:8080
+        staging:
+          local_root: /data/sab/.proxyarr-staging
+          reported_root: /proxyarr/sab-main
+          source_paths:
+            - from: /downloads/completed
+              to: /data/sab/completed
     groups:
       - name: radarr
         category: radarr
@@ -248,14 +251,30 @@ any explicit value).
 SQLite database (`database:`, WAL-mode, migrated on startup). The same release from different
 indexers dedupes because the content key is a hash of the NZB's segment message-IDs. A duplicate
 `addfile` adds a claim and returns the existing `nzo_id`; a `delete` removes that instance's claim
-and only forwards the real delete (honoring `del_files`) once the **last** claim is gone. Queue and
-history requests remove the instance-specific upstream category filter, then filter the result to
-that instance's claims and echo its original category back.
+and only removes the upstream job and its completed original once the **last** claim is gone. If
+SABnzbd is still post-processing, Proxyarr returns HTTP 409 and keeps the last claim visible so the
+delete can be retried when the job finishes. Queue and history requests remove the instance-specific
+upstream category filter, then filter the result to that instance's claims and echo its original
+category back.
 
 > **First-run category check (SABnzbd).** On a fresh SABnzbd, Radarr's "does my category exist?"
 > check runs before anything has been added. List the categories your *arrs use under
 > the group's `announce_categories` so proxyarr reports them as existing; categories are otherwise
 > learned from the claims that already exist.
+
+### Isolated SABnzbd import paths
+
+Every SABnzbd claimant gets a separate hardlinked release tree. Arr can move or remove its own
+view without removing a sibling's view or the original. The final release removes the completed
+original even if Arr sends `del_files=0`; it does not remove files already imported into libraries.
+
+- Staging requires Linux or macOS. Mount one writable parent containing both the SABnzbd
+  completed directories and `local_root` into Proxyarr so they share a filesystem and mount. `source_paths.from` is the completed path
+  SABnzbd reports; `to` is the same directory as Proxyarr sees it.
+- Run Proxyarr, SABnzbd, and Arr under the same numeric UID. Set `shared_uid` to check Proxyarr's
+  runtime UID at startup. Mount the staging root where Arr sees `reported_root`, or map it in Arr.
+- Keep the SQLite database and its parent writable and persistent. Use dedicated release directories
+  or single-file outputs, not a common directory reported as several jobs' completed storage.
 
 ### Known edges (accepted)
 
@@ -268,7 +287,8 @@ that instance's claims and echo its original category back.
   once (it self-heals).
 - Third-party callers parsing qBittorrent's JSON add response would see a synthetic `Ok.` on a
   duplicate add. `hashes=all` / `value=all` are forwarded unchanged with a warning (Radarr never
-  sends them). Pre-existing user tags identical to an instance name would count as managed.
+  sends them), except `value=all` is rejected for SABnzbd. Pre-existing user tags identical
+  to an instance name would count as managed.
 
 ### Logging
 
@@ -287,6 +307,8 @@ un-redacted upstream URLs — is disabled by default (re-enable with an override
 accept that).
 
 ## Running
+
+Set the SABnzbd storage paths and shared UID in the example to match your environment before running.
 
 ```sh
 dotnet run --project src/Proxyarr -- --config config/config.example.yml
@@ -318,7 +340,16 @@ Tests require the .NET 11 SDK and use Microsoft.Testing.Platform; run everything
   query, remove, ...). Skipped automatically when Docker isn't available, or explicitly with
   `PROXYARR_SKIP_INTEGRATION=1`.
 
-`docker build --target test .` runs the mock-based suite inside the image build.
+Staging coverage also includes real filesystem hardlinks, schema upgrades, publication/restart
+recovery and fail-closed responses. Docker tests drive normal imports through two Sonarr
+4.0.20.3014 containers in both orders across a Proxyarr restart, plus a Radarr 6.4.4.10685 smoke
+case, with generated media and a controlled SABnzbd history fixture. Separate SABnzbd 5.0.4/5.1.3
+tests cover root/config/fullstatus, paused queues and final deletion of a seeded completed job,
+not live NNTP download/unpack compatibility.
+No public indexer, Usenet account or production file is required.
+
+`docker build --target test .` runs the unit suite (including real-filesystem staging tests)
+inside the Linux image build.
 
 ## Extending
 
@@ -342,7 +373,7 @@ src/Proxyarr/
 ├── Configuration/              # YAML config model, loader, validation
 ├── Clients/                    # one adapter per download client type
 │   ├── QBittorrent/            # pass-through + dedup (tags, bencode/magnet hashing, share limits)
-│   └── Sabnzbd/                # pass-through + dedup (claims, NZB content key)
+│   └── Sabnzbd/                # required dedup + hardlink staging
 ├── Dedupe/                     # shared dedup infra: groups, keyed lock, SQLite claim store (EF Core)
 ├── Forwarding/                 # YARP pass-through (prefix strip, request logging)
 └── Logging/                    # logfmt/JSON formatters, query redaction

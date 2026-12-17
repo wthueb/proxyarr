@@ -1,6 +1,7 @@
 using System.Net;
 using Proxyarr.Configuration;
 using Proxyarr.Tests.Support;
+using Proxyarr.TestSupport;
 using WireMock.RequestBuilders;
 using WireMock.ResponseBuilders;
 using WireMock.Server;
@@ -49,8 +50,10 @@ public class RoutingTests
             .Given(Request.Create().WithPath("/api").WithParam("mode", "version").UsingGet())
             .RespondWith(Response.Create().WithBody("SABnzbd"));
 
+        using var storage = new SabnzbdTestStorage();
         using var factory = new ProxyAppFactory(
             $"""
+            database: {storage.Database}
             clients:
               qbittorrent:
                 upstreams:
@@ -63,9 +66,18 @@ public class RoutingTests
                 upstreams:
                   - name: main
                     url: {upstream.Url}
+                    staging:
+                      local_root: {storage.Staging}
+                      reported_root: /reported/sab
+                      source_paths:
+                        - from: /downloads/complete
+                          to: {storage.Source}
+                groups:
+                  - name: main
                 instances:
                   - name: radarr
                     upstream: main
+                    group: main
             """
         );
         using var client = factory.CreateClient();
@@ -140,16 +152,27 @@ public class RoutingTests
             .Given(Request.Create().WithPath("/sabnzbd/api").UsingGet())
             .RespondWith(Response.Create().WithBody("""{"version": "5.0.4"}"""));
 
+        using var storage = new SabnzbdTestStorage();
         using var factory = new ProxyAppFactory(
             $"""
+            database: {storage.Database}
             clients:
               sabnzbd:
                 upstreams:
                   - name: main
                     url: {upstream.Url}/sabnzbd
+                    staging:
+                      local_root: {storage.Staging}
+                      reported_root: /reported/sab
+                      source_paths:
+                        - from: /downloads/complete
+                          to: {storage.Source}
+                groups:
+                  - name: main
                 instances:
                   - name: sab
                     upstream: main
+                    group: main
             """
         );
         using var client = factory.CreateClient();
@@ -173,16 +196,27 @@ public class RoutingTests
             .Given(Request.Create().WithPath("/api").UsingGet())
             .RespondWith(Response.Create().WithBody("""{"version": "5.0.4"}"""));
 
+        using var storage = new SabnzbdTestStorage();
         using var factory = new ProxyAppFactory(
             $"""
+            database: {storage.Database}
             clients:
               sabnzbd:
                 upstreams:
                   - name: main
                     url: {upstream.Url}
+                    staging:
+                      local_root: {storage.Staging}
+                      reported_root: /reported/sab
+                      source_paths:
+                        - from: /downloads/complete
+                          to: {storage.Source}
+                groups:
+                  - name: main
                 instances:
                   - name: radarr
                     upstream: main
+                    group: main
             """
         );
         using var client = factory.CreateClient();

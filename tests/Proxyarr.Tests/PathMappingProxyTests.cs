@@ -31,16 +31,6 @@ public sealed class PathMappingProxyTests : IDisposable
                 instances:
                   - name: mapped
                     upstream: main
-              sabnzbd:
-                upstreams:
-                  - name: main
-                    url: {_upstream.Url}
-                    path_mappings:
-                      - from: /downloads
-                        to: /proxyarr/sab
-                instances:
-                  - name: mapped
-                    upstream: main
             """
         );
         _client = _factory.CreateClient(new() { AllowAutoRedirect = false, HandleCookies = false });
@@ -121,67 +111,6 @@ public sealed class PathMappingProxyTests : IDisposable
     }
 
     [Fact]
-    public async Task Sabnzbd_rewrites_config_status_and_listing_paths()
-    {
-        Stub(
-            "/api",
-            """{"config":{"misc":{"complete_dir":"/downloads/complete"},"categories":[{"name":"relative","dir":"movies"},{"name":"absolute","dir":"/downloads/special"}]}}""",
-            "get_config"
-        );
-        Stub(
-            "/api",
-            """{"status":{"uptime":"1m","complete_dir":"/downloads/complete","completedir":"/downloads/legacy-complete"}}""",
-            "fullstatus"
-        );
-        Stub(
-            "/api",
-            """{"history":{"slots":[{"nzo_id":"one","storage":"/downloads/complete/Movie"}]}}""",
-            "history"
-        );
-        Stub(
-            "/api",
-            """{"queue":{"slots":[{"nzo_id":"two","storage":"/downloads/incomplete/Movie"}]}}""",
-            "queue"
-        );
-
-        using var config = await GetJson("/sabnzbd/mapped/api?mode=get_config&output=json");
-        var configRoot = config.RootElement.GetProperty("config");
-        Assert.Equal(
-            "/proxyarr/sab/complete",
-            configRoot.GetProperty("misc").GetProperty("complete_dir").GetString()
-        );
-        var categoryDirs = configRoot
-            .GetProperty("categories")
-            .EnumerateArray()
-            .Select(category => category.GetProperty("dir").GetString())
-            .ToList();
-        Assert.Contains("movies", categoryDirs);
-        Assert.Contains("/proxyarr/sab/special", categoryDirs);
-
-        using var status = await GetJson("/sabnzbd/mapped/api?mode=fullstatus&output=json");
-        Assert.Equal(
-            "/proxyarr/sab/complete",
-            status.RootElement.GetProperty("status").GetProperty("complete_dir").GetString()
-        );
-        Assert.Equal(
-            "/proxyarr/sab/legacy-complete",
-            status.RootElement.GetProperty("status").GetProperty("completedir").GetString()
-        );
-
-        using var history = await GetJson("/sabnzbd/mapped/api?mode=history&output=json");
-        Assert.Equal(
-            "/proxyarr/sab/complete/Movie",
-            Slot(history, "history").GetProperty("storage").GetString()
-        );
-
-        using var queue = await GetJson("/sabnzbd/mapped/api?mode=queue&output=json");
-        Assert.Equal(
-            "/proxyarr/sab/incomplete/Movie",
-            Slot(queue, "queue").GetProperty("storage").GetString()
-        );
-    }
-
-    [Fact]
     public async Task Rewritten_requests_disable_upstream_compression()
     {
         Stub("/api/v2/torrents/info", "[]");
@@ -203,16 +132,9 @@ public sealed class PathMappingProxyTests : IDisposable
         return JsonDocument.Parse(json);
     }
 
-    private void Stub(string path, string body, string? mode = null)
-    {
-        var request = Request.Create().WithPath(path).UsingGet();
-        if (mode is not null)
-        {
-            request.WithParam("mode", mode);
-        }
-
+    private void Stub(string path, string body) =>
         _upstream
-            .Given(request)
+            .Given(Request.Create().WithPath(path).UsingGet())
             .RespondWith(
                 Response
                     .Create()
@@ -220,8 +142,4 @@ public sealed class PathMappingProxyTests : IDisposable
                     .WithHeader("Content-Type", "application/json")
                     .WithBody(body)
             );
-    }
-
-    private static JsonElement Slot(JsonDocument document, string container) =>
-        document.RootElement.GetProperty(container).GetProperty("slots").EnumerateArray().Single();
 }

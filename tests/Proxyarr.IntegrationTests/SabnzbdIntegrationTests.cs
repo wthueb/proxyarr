@@ -2,6 +2,7 @@ using System.Net;
 using System.Text;
 using System.Text.Json;
 using Proxyarr.IntegrationTests.Support;
+using Proxyarr.TestSupport;
 
 namespace Proxyarr.IntegrationTests;
 
@@ -24,6 +25,7 @@ public sealed class SabnzbdIntegrationTests : IClassFixture<SabnzbdContainerFixt
         </nzb>
         """;
 
+    private readonly SabnzbdTestStorage? _storage;
     private readonly ProxyAppFactory? _factory;
     private readonly HttpClient? _client;
 
@@ -31,19 +33,27 @@ public sealed class SabnzbdIntegrationTests : IClassFixture<SabnzbdContainerFixt
     {
         Assert.SkipWhen(sabnzbd.SkipReason is not null, sabnzbd.SkipReason ?? "");
 
+        _storage = new SabnzbdTestStorage();
         _factory = new ProxyAppFactory(
             $"""
+            database: {_storage.Database}
             clients:
               sabnzbd:
                 upstreams:
                   - name: main
                     url: {sabnzbd.UpstreamUrl}
-                    path_mappings:
-                      - from: /config
-                        to: /proxyarr/sab-config
+                    staging:
+                      local_root: {_storage.Staging}
+                      reported_root: /proxyarr/sab-config
+                      source_paths:
+                        - from: /config/Downloads/complete
+                          to: {_storage.Source}
+                groups:
+                  - name: main
                 instances:
                   - name: sab
                     upstream: main
+                    group: main
             """
         );
         _client = _factory.CreateClient();
@@ -55,6 +65,7 @@ public sealed class SabnzbdIntegrationTests : IClassFixture<SabnzbdContainerFixt
     {
         _client?.Dispose();
         _factory?.Dispose();
+        _storage?.Dispose();
     }
 
     [Fact]

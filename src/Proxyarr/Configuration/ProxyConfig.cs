@@ -1,3 +1,4 @@
+using System.Text.Json.Serialization;
 using YamlDotNet.Serialization;
 
 namespace Proxyarr.Configuration;
@@ -18,7 +19,7 @@ public sealed class ProxyConfig
     /// <summary>
     /// Path to the SQLite database that backs SABnzbd cross-instance dedup. Optional; defaults to
     /// <c>proxyarr.db</c> next to the config file (set in <c>Program</c>). Only used when at least
-    /// one sabnzbd instance references a group.
+    /// one SABnzbd instance is configured.
     /// </summary>
     public string? Database { get; set; }
 }
@@ -52,6 +53,20 @@ public sealed class ClientUpstreamConfig
     /// real clients unambiguous even though *arr sees every client at the proxy's one host.
     /// </summary>
     public List<ClientPathMappingConfig> PathMappings { get; set; } = [];
+
+    public SabnzbdStagingConfig? Staging { get; set; }
+}
+
+public sealed class SabnzbdStagingConfig
+{
+    public string LocalRoot { get; set; } = "";
+
+    public string ReportedRoot { get; set; } = "";
+
+    [JsonIgnore]
+    public uint? SharedUid { get; set; }
+
+    public List<ClientPathMappingConfig> SourcePaths { get; set; } = [];
 }
 
 public sealed class ClientPathMappingConfig
@@ -160,6 +175,12 @@ public sealed class ClientInstanceConfig
     /// </summary>
     public string Upstream { get; set; } = "";
 
+    public string UpstreamName { get; set; } = "";
+
+    public string? StagingNamespace { get; internal set; }
+
+    public SabnzbdStagingConfig? Staging { get; set; }
+
     /// <summary>
     /// Path rewrites inherited from the named upstream. The list is normalized and ordered by
     /// longest <c>From</c> prefix during configuration loading.
@@ -173,7 +194,7 @@ public sealed class ClientInstanceConfig
     /// </summary>
     public DedupeConfig? Dedupe { get; set; }
 
-    /// <summary>Whether this instance participates in cross-instance dedup.</summary>
+    /// <summary>Whether this instance participates in dedup. Always set for SABnzbd.</summary>
     public bool DedupeEnabled => Dedupe is not null;
 }
 

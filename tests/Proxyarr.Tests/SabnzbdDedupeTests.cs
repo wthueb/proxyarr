@@ -1,7 +1,7 @@
 using System.Text;
 using System.Text.Json;
-using Microsoft.Data.Sqlite;
 using Proxyarr.Tests.Support;
+using Proxyarr.TestSupport;
 using WireMock.RequestBuilders;
 using WireMock.ResponseBuilders;
 using WireMock.Server;
@@ -10,16 +10,12 @@ namespace Proxyarr.Tests;
 
 /// <summary>
 /// Unit coverage for SABnzbd cross-instance dedup, driving the real proxy (with its SQLite claim
-/// store on a temp file) against a WireMock fake SABnzbd. Two dedupe instances (sab1/sab2) plus a
-/// dedupe-off instance (plain) share one upstream URL.
+/// store on a temp file) against two claims sharing a single upstream.
 /// </summary>
 public sealed class SabnzbdDedupeTests : IDisposable
 {
     private readonly WireMockServer _upstream = WireMockServer.Start();
-    private readonly string _dbPath = Path.Combine(
-        Path.GetTempPath(),
-        $"proxyarr-sabtest-{Guid.NewGuid():N}.db"
-    );
+    private readonly SabnzbdTestStorage _storage = new();
     private readonly ProxyAppFactory _factory;
     private readonly HttpClient _client;
 
@@ -29,15 +25,18 @@ public sealed class SabnzbdDedupeTests : IDisposable
     {
         _factory = new ProxyAppFactory(
             $"""
-            database: {_dbPath}
+            database: {_storage.Database}
             clients:
               sabnzbd:
                 upstreams:
                   - name: main
                     url: {_upstream.Url}
-                    path_mappings:
-                      - from: /downloads
-                        to: /proxyarr/sab
+                    staging:
+                      local_root: {_storage.Staging}
+                      reported_root: /proxyarr/sab
+                      source_paths:
+                        - from: /downloads
+                          to: {_storage.Source}
                 groups:
                   - name: shared
                     category: proxyarr
@@ -49,8 +48,6 @@ public sealed class SabnzbdDedupeTests : IDisposable
                   - name: sab2
                     upstream: main
                     group: shared
-                  - name: plain
-                    upstream: main
             """
         );
         _client = _factory.CreateClient(new() { AllowAutoRedirect = false, HandleCookies = false });
@@ -62,15 +59,7 @@ public sealed class SabnzbdDedupeTests : IDisposable
         _factory.Dispose();
         _upstream.Stop();
         _upstream.Dispose();
-        SqliteConnection.ClearAllPools();
-        foreach (var suffix in new[] { "", "-wal", "-shm" })
-        {
-            try
-            {
-                File.Delete(_dbPath + suffix);
-            }
-            catch (IOException) { }
-        }
+        _storage.Dispose();
     }
 
     [Fact]
@@ -165,7 +154,7 @@ public sealed class SabnzbdDedupeTests : IDisposable
         var history = await GetJson("sab1", "mode=history&apikey=k");
         Assert.Equal("movies", SlotCat(history, "history", "nzo-1"));
         Assert.Equal(
-            "/proxyarr/sab/Movie",
+            "",
             history
                 .RootElement.GetProperty("history")
                 .GetProperty("slots")
@@ -224,8 +213,8 @@ public sealed class SabnzbdDedupeTests : IDisposable
         Assert.Contains("movies", names); // claimed
         Assert.Contains("ann-a", names); // announced
         Assert.Contains("ann-b", names);
-        Assert.Equal(
-            "/proxyarr/sab/complete",
+        Assert.StartsWith(
+            "/proxyarr/sab/",
             config
                 .RootElement.GetProperty("config")
                 .GetProperty("misc")
@@ -250,17 +239,6 @@ public sealed class SabnzbdDedupeTests : IDisposable
         // The job now lives under new-nzo, so the queue listing rewrites that slot's category.
         var queue = await GetJson("sab1", "mode=queue&apikey=k");
         Assert.Equal("movies", SlotCat(queue, "queue", "new-nzo"));
-    }
-
-    [Fact]
-    public async Task Dedupe_off_instance_forwards_addfile_unchanged()
-    {
-        StubAddfile("nzo-x");
-
-        await AddNzb("plain", Nzb("plain@seg"), "movies");
-
-        var forwarded = Requests("addfile").Single().RequestMessage!;
-        Assert.Equal("movies", forwarded.Query!["cat"].Single()); // category not translated
     }
 
     // ---- helpers --------------------------------------------------------------------------------

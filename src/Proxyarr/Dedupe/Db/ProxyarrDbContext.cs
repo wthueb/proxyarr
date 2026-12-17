@@ -24,8 +24,18 @@ public sealed class Job
 
     public DateTime CreatedAt { get; set; }
 
-    /// <summary>Last time the job was seen in a queue/history listing; drives stale pruning.</summary>
+    /// <summary>Last time the job was seen in a queue/history listing.</summary>
     public DateTime LastSeenAt { get; set; }
+
+    public int Generation { get; set; }
+
+    public string? DeleteParameters { get; set; }
+
+    public bool DeleteAcknowledged { get; set; }
+
+    public UpstreamDeleteState UpstreamDeleteState { get; set; }
+
+    public string? CompletedOriginals { get; set; }
 
     public ICollection<Claim> Claims { get; set; } = new List<Claim>();
 }
@@ -43,7 +53,49 @@ public sealed class Claim
 
     public DateTime CreatedAt { get; set; }
 
+    public DateTime? ReleasedAt { get; set; }
+
+    public int Attempt { get; set; }
+
     public Job Job { get; set; } = null!;
+}
+
+public enum UpstreamDeleteState
+{
+    NotStarted,
+    Prepared,
+    Confirmed,
+}
+
+public enum StagingViewState
+{
+    Preparing,
+    Ready,
+    CleanupPending,
+    Cleaned,
+}
+
+public sealed class StagingView
+{
+    public string Id { get; set; } = "";
+    public int JobId { get; set; }
+    public Job Job { get; set; } = null!;
+    public int Generation { get; set; }
+    public string Instance { get; set; } = "";
+    public int Attempt { get; set; }
+    public string UpstreamName { get; set; } = "";
+    public string RelativePath { get; set; } = "";
+    public string Source { get; set; } = "";
+    public string StorageSuffix { get; set; } = "";
+    public string Manifest { get; set; } = "";
+    public StagingViewState State { get; set; }
+}
+
+public sealed class StagingInstallation
+{
+    public string Name { get; set; } = "";
+    public string Identity { get; set; } = "";
+    public string Owner { get; set; } = "";
 }
 
 /// <summary>
@@ -57,6 +109,10 @@ public sealed class ProxyarrDbContext(DbContextOptions<ProxyarrDbContext> option
 
     public DbSet<Claim> Claims => Set<Claim>();
 
+    public DbSet<StagingView> StagingViews => Set<StagingView>();
+
+    public DbSet<StagingInstallation> StagingInstallations => Set<StagingInstallation>();
+
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
         var job = modelBuilder.Entity<Job>();
@@ -69,6 +125,21 @@ public sealed class ProxyarrDbContext(DbContextOptions<ProxyarrDbContext> option
             .OnDelete(DeleteBehavior.Cascade);
 
         modelBuilder.Entity<Claim>().HasKey(claim => new { claim.JobId, claim.Instance });
+        var view = modelBuilder.Entity<StagingView>();
+        view.HasKey(entity => entity.Id);
+        var viewKey = view.HasIndex(entity => new
+        {
+            entity.JobId,
+            entity.Generation,
+            entity.Instance,
+            entity.Attempt,
+        });
+        viewKey.IsUnique();
+        view.HasOne(entity => entity.Job)
+            .WithMany()
+            .HasForeignKey(entity => entity.JobId)
+            .OnDelete(DeleteBehavior.Restrict);
+        modelBuilder.Entity<StagingInstallation>().HasKey(entity => entity.Name);
     }
 }
 

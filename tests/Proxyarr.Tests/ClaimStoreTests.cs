@@ -1,6 +1,7 @@
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging.Abstractions;
+using Proxyarr.Clients.Sabnzbd;
 using Proxyarr.Dedupe;
 using Proxyarr.Dedupe.Db;
 
@@ -8,24 +9,27 @@ namespace Proxyarr.Tests;
 
 /// <summary>
 /// Exercises the claim store against a real temporary SQLite file (not the EF in-memory provider),
-/// so the checked-in migration, unique indexes, cascade delete, and concurrent access are all
+/// so the checked-in migrations, unique indexes, and concurrent access are all
 /// covered.
 /// </summary>
 public sealed class ClaimStoreTests : IAsyncLifetime
 {
-    private const string Group = "sabnzbd|url:http://sab:8080";
+    private const string Group = "sabnzbd|group:shared";
 
     private readonly string _path = Path.Combine(
         Path.GetTempPath(),
         $"proxyarr-claims-{Guid.NewGuid():N}.db"
     );
     private ClaimStore _store = null!;
+    private SabnzbdStagingStore _staging = null!;
 
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
     public async ValueTask InitializeAsync()
     {
-        _store = new ClaimStore(new TestDbFactory(_path), NullLogger<ClaimStore>.Instance);
+        var factory = new TestDbFactory(_path);
+        _store = new ClaimStore(factory, NullLogger<ClaimStore>.Instance);
+        _staging = new SabnzbdStagingStore(factory);
         await _store.InitializeAsync(Ct);
     }
 
@@ -77,21 +81,31 @@ public sealed class ClaimStoreTests : IAsyncLifetime
         var job = await _store.AddJobAsync(Group, "shared", "nzo-s", "radarr1", "movies", Ct);
         await _store.AddClaimAsync(job.Id, "radarr2", "tv", Ct);
 
-        Assert.Equal(1, await _store.RemoveClaimAsync(Group, "nzo-s", "radarr1", Ct));
-        Assert.Equal(0, await _store.RemoveClaimAsync(Group, "nzo-s", "radarr2", Ct));
+        await _staging.ReleaseAsync(job.Id, "radarr1", "{}", Ct);
+        var afterFirst = (await _store.GetByNzoIdAsync(Group, "nzo-s", Ct))!;
+        Assert.Null(afterFirst.DeleteParameters);
+        Assert.Single(afterFirst.Claims, claim => claim.ReleasedAt is null);
+
+        await _staging.ReleaseAsync(job.Id, "radarr2", "{}", Ct);
+        var afterLast = (await _store.GetByNzoIdAsync(Group, "nzo-s", Ct))!;
+        Assert.Equal("{}", afterLast.DeleteParameters);
+        Assert.All(afterLast.Claims, claim => Assert.NotNull(claim.ReleasedAt));
     }
 
     [Fact]
-    public async Task Deleting_a_job_cascades_to_its_claims()
+    public async Task A_released_claim_is_reopened_with_a_new_attempt()
     {
-        var job = await _store.AddJobAsync(Group, "gone", "nzo-g", "radarr1", "movies", Ct);
+        var job = await _store.AddJobAsync(Group, "shared", "nzo-s", "radarr1", "movies", Ct);
         await _store.AddClaimAsync(job.Id, "radarr2", "tv", Ct);
+        await _staging.ReleaseAsync(job.Id, "radarr2", "{}", Ct);
+        await _store.AddClaimAsync(job.Id, "radarr2", "docs", Ct);
 
-        await _store.DeleteJobAsync(job.Id, Ct);
-
-        await using var db = new TestDbFactory(_path).CreateDbContext();
-        Assert.Empty(db.Jobs);
-        Assert.Empty(db.Claims); // cascade removed the claims
+        var reopened = (await _store.GetByNzoIdAsync(Group, "nzo-s", Ct))!.Claims.Single(claim =>
+            claim.Instance == "radarr2"
+        );
+        Assert.Null(reopened.ReleasedAt);
+        Assert.Equal("docs", reopened.Category);
+        Assert.Equal(1, reopened.Attempt);
     }
 
     [Fact]
@@ -118,25 +132,28 @@ public sealed class ClaimStoreTests : IAsyncLifetime
     [Fact]
     public async Task Updates_the_nzo_id_after_a_retry()
     {
-        await _store.AddJobAsync(Group, "retry", "old-nzo", "radarr1", "movies", Ct);
+        var job = await _store.AddJobAsync(Group, "retry", "old-nzo", "radarr1", "movies", Ct);
 
-        await _store.UpdateNzoIdAsync(Group, "old-nzo", "new-nzo", Ct);
+        await _staging.BeginGenerationAsync(job.Id, "new-nzo", Ct);
 
         Assert.Null(await _store.GetByNzoIdAsync(Group, "old-nzo", Ct));
-        Assert.NotNull(await _store.GetByNzoIdAsync(Group, "new-nzo", Ct));
+        Assert.Equal(1, (await _store.GetByNzoIdAsync(Group, "new-nzo", Ct))!.Generation);
     }
 
     [Fact]
-    public async Task Reconcile_prunes_jobs_unseen_past_the_grace_window()
+    public async Task Observing_a_listing_does_not_prune_jobs_that_are_not_listed()
     {
-        await _store.AddJobAsync(Group, "stale", "nzo-stale", "radarr1", "movies", Ct);
-        await _store.AddJobAsync(Group, "fresh", "nzo-fresh", "radarr1", "movies", Ct);
+        var stale = await _store.AddJobAsync(Group, "stale", "nzo-stale", "radarr1", "movies", Ct);
+        var fresh = await _store.AddJobAsync(Group, "fresh", "nzo-fresh", "radarr1", "movies", Ct);
+        await _staging.TouchAsync(Group, ["nzo-fresh"], Ct);
 
-        // Zero grace: everything not in the "seen" set is immediately older than the cutoff.
-        await _store.ReconcileAsync(Group, ["nzo-fresh"], TimeSpan.Zero, Ct);
-
-        Assert.Null(await _store.GetByNzoIdAsync(Group, "nzo-stale", Ct));
-        Assert.NotNull(await _store.GetByNzoIdAsync(Group, "nzo-fresh", Ct));
+        Assert.Equal(
+            stale.LastSeenAt,
+            (await _store.GetByNzoIdAsync(Group, "nzo-stale", Ct))!.LastSeenAt
+        );
+        Assert.True(
+            (await _store.GetByNzoIdAsync(Group, "nzo-fresh", Ct))!.LastSeenAt >= fresh.LastSeenAt
+        );
     }
 
     [Fact]

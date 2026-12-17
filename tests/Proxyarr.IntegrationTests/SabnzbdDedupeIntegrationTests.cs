@@ -2,6 +2,7 @@ using System.Net;
 using System.Text;
 using System.Text.Json;
 using Proxyarr.IntegrationTests.Support;
+using Proxyarr.TestSupport;
 
 namespace Proxyarr.IntegrationTests;
 
@@ -17,10 +18,7 @@ public sealed class SabnzbdDedupeIntegrationTests
     private const string ApiKey = SabnzbdContainerFixture.ApiKey;
 
     private readonly string _upstreamUrl;
-    private readonly string _dbPath = Path.Combine(
-        Path.GetTempPath(),
-        $"proxyarr-sabit-{Guid.NewGuid():N}.db"
-    );
+    private readonly SabnzbdTestStorage? _storage;
     private readonly ProxyAppFactory? _factory;
     private readonly HttpClient? _client;
     private readonly HttpClient _raw = new();
@@ -29,15 +27,21 @@ public sealed class SabnzbdDedupeIntegrationTests
     {
         Assert.SkipWhen(sabnzbd.SkipReason is not null, sabnzbd.SkipReason ?? "");
         _upstreamUrl = sabnzbd.UpstreamUrl;
-
+        _storage = new SabnzbdTestStorage();
         _factory = new ProxyAppFactory(
             $"""
-            database: {_dbPath}
+            database: {_storage.Database}
             clients:
               sabnzbd:
                 upstreams:
                   - name: main
                     url: {_upstreamUrl}
+                    staging:
+                      local_root: {_storage.Staging}
+                      reported_root: /reported/sab
+                      source_paths:
+                        - from: /config/Downloads/complete
+                          to: {_storage.Source}
                 groups:
                   - name: main
                     category: proxyarr-it
@@ -60,15 +64,7 @@ public sealed class SabnzbdDedupeIntegrationTests
         _client?.Dispose();
         _factory?.Dispose();
         _raw.Dispose();
-        Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
-        foreach (var suffix in new[] { "", "-wal", "-shm" })
-        {
-            try
-            {
-                File.Delete(_dbPath + suffix);
-            }
-            catch (IOException) { }
-        }
+        _storage?.Dispose();
     }
 
     [Fact]

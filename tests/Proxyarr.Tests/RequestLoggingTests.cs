@@ -1,5 +1,6 @@
 using Microsoft.Extensions.Logging;
 using Proxyarr.Tests.Support;
+using Proxyarr.TestSupport;
 using WireMock.RequestBuilders;
 using WireMock.ResponseBuilders;
 using WireMock.Server;
@@ -10,6 +11,7 @@ namespace Proxyarr.Tests;
 public sealed class RequestLoggingTests : IDisposable
 {
     private readonly WireMockServer _upstream;
+    private readonly SabnzbdTestStorage _storage = new();
     private readonly CapturingLoggerProvider _logs = new();
     private readonly ProxyAppFactory _factory;
     private readonly HttpClient _client;
@@ -26,6 +28,7 @@ public sealed class RequestLoggingTests : IDisposable
 
         _factory = new ProxyAppFactory(
             $"""
+            database: {_storage.Database}
             logging:
               level: debug
             clients:
@@ -40,9 +43,18 @@ public sealed class RequestLoggingTests : IDisposable
                 upstreams:
                   - name: main
                     url: {_upstream.Url}
+                    staging:
+                      local_root: {_storage.Staging}
+                      reported_root: /reported/sab
+                      source_paths:
+                        - from: /downloads/complete
+                          to: {_storage.Source}
+                groups:
+                  - name: main
                 instances:
                   - name: sab
                     upstream: main
+                    group: main
             """,
             _logs
         );
@@ -53,6 +65,7 @@ public sealed class RequestLoggingTests : IDisposable
     {
         _client.Dispose();
         _factory.Dispose();
+        _storage.Dispose();
         _upstream.Stop();
         _upstream.Dispose();
     }

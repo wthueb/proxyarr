@@ -11,6 +11,10 @@ public sealed class SabnzbdContainerFixture : IAsyncLifetime
 
     public const string ApiKey = "proxyarrintegrationapikey0001";
 
+    public string ContainerImage { get; init; } = Image;
+
+    public string? CompletedRoot { get; init; }
+
     // inet_exposure 4 grants full API (with key) access to non-local addresses, which covers
     // requests arriving via the Docker port mapping.
     private const string SabnzbdIni = $"""
@@ -38,15 +42,19 @@ public sealed class SabnzbdContainerFixture : IAsyncLifetime
             return;
         }
 
-        _container = new ContainerBuilder(Image)
+        var builder = new ContainerBuilder(ContainerImage)
             .WithPortBinding(8080, assignRandomHostPort: true)
             .WithEnvironment("TZ", "Etc/UTC")
             .WithResourceMapping(
                 Encoding.UTF8.GetBytes(SabnzbdIni),
                 FilePath.Of("/config/sabnzbd.ini")
-            )
-            .Build();
+            );
+        if (CompletedRoot is not null)
+        {
+            builder = builder.WithBindMount(CompletedRoot, "/fixture-completed");
+        }
 
+        _container = builder.Build();
         await _container.StartAsync();
         UpstreamUrl = $"http://127.0.0.1:{_container.GetMappedPublicPort(8080)}";
 
@@ -75,6 +83,28 @@ public sealed class SabnzbdContainerFixture : IAsyncLifetime
             }
 
             await Task.Delay(500);
+        }
+    }
+
+    public async Task SeedCompletedHistoryAsync(string id, CancellationToken ct)
+    {
+        var result = await _container!.ExecAsync(
+            [
+                "python3",
+                "-c",
+                """
+                import glob, sqlite3, sys, time
+                with sqlite3.connect(glob.glob('/config/**/history*.db', recursive=True)[0]) as db:
+                    db.execute('INSERT INTO history(completed, name, nzb_name, category, status, nzo_id, storage, path, stage_log, bytes) VALUES(?,?,?,?,?,?,?,?,?,?)',
+                        (int(time.time()), 'Fixture release', 'fixture.nzb', 'tv', 'Completed', sys.argv[1], '/fixture-completed/release', '/fixture-incomplete/release', '', 7))
+                """,
+                id,
+            ],
+            ct
+        );
+        if (result.ExitCode != 0)
+        {
+            throw new InvalidOperationException(result.Stderr);
         }
     }
 

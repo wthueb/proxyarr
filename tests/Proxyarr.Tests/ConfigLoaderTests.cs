@@ -43,6 +43,12 @@ public class ConfigLoaderTests
                 upstreams:
                   - name: main
                     url: http://sabnzbd:9092
+                    staging:
+                      local_root: /data/sab/staging
+                      reported_root: /reported/sab/staging
+                      source_paths:
+                        - from: /downloads/complete
+                          to: /data/sab/complete
                 groups:
                   - name: radarr
                     category: radarr
@@ -165,10 +171,10 @@ public class ConfigLoaderTests
             ConfigLoader.Parse(
                 """
                 clients:
-                  sabnzbd:
+                  qbittorrent:
                     upstreams:
                       - name: main
-                        url: http://sab:8080
+                        url: http://qbit:8080
                         path_mappings:
                           - from: C:\Downloads
                             to: /proxyarr/sab-a
@@ -237,9 +243,18 @@ public class ConfigLoaderTests
                 upstreams:
                   - name: main
                     url: http://sab:8080
+                    staging:
+                      local_root: /data/sab/staging
+                      reported_root: /reported/sab/staging
+                      source_paths:
+                        - from: /downloads/complete
+                          to: /data/sab/complete
+                groups:
+                  - name: main
                 instances:
                   - name: radarr
                     upstream: main
+                    group: main
             """
         );
 

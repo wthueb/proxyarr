@@ -1,6 +1,7 @@
 using System.Net;
 using System.Text.Json;
 using Proxyarr.Tests.Support;
+using Proxyarr.TestSupport;
 using WireMock.RequestBuilders;
 using WireMock.ResponseBuilders;
 using WireMock.Server;
@@ -8,28 +9,39 @@ using WireMock.Server;
 namespace Proxyarr.Tests;
 
 /// <summary>
-/// Pass-through behavior for the SABnzbd API surface, using WireMock as a fake SABnzbd instance.
-/// SABnzbd is a single /api endpoint dispatched on the 'mode' query parameter.
+/// Exercises the SABnzbd API allow-list and request forwarding behind mandatory staging.
 /// </summary>
-public sealed class SabnzbdPassThroughTests : IDisposable
+public sealed class SabnzbdApiTests : IDisposable
 {
     private readonly WireMockServer _upstream;
+    private readonly SabnzbdTestStorage _storage = new();
     private readonly ProxyAppFactory _factory;
     private readonly HttpClient _client;
 
-    public SabnzbdPassThroughTests()
+    public SabnzbdApiTests()
     {
         _upstream = WireMockServer.Start();
         _factory = new ProxyAppFactory(
             $"""
+            database: {_storage.Database}
             clients:
               sabnzbd:
                 upstreams:
                   - name: main
                     url: {_upstream.Url}
+                    staging:
+                      local_root: {_storage.Staging}
+                      reported_root: /reported/sab
+                      source_paths:
+                        - from: /downloads/complete
+                          to: {_storage.Source}
+                groups:
+                  - name: main
+                    category: shared
                 instances:
                   - name: sab
                     upstream: main
+                    group: main
             """
         );
         _client = _factory.CreateClient(new() { AllowAutoRedirect = false, HandleCookies = false });
@@ -39,22 +51,24 @@ public sealed class SabnzbdPassThroughTests : IDisposable
     {
         _client.Dispose();
         _factory.Dispose();
+        _storage.Dispose();
         _upstream.Stop();
         _upstream.Dispose();
     }
 
     [Theory]
-    [InlineData("version")]
-    [InlineData("get_config")]
-    [InlineData("fullstatus")]
-    [InlineData("queue")]
-    [InlineData("history")]
-    [InlineData("retry")]
-    public async Task Every_allowed_mode_is_forwarded(string mode)
+    [InlineData("version", "version", "\"5.1.3\"")]
+    [InlineData("get_config", "config", "{\"misc\":{}}")]
+    [InlineData("fullstatus", "status", "{}")]
+    [InlineData("queue", "queue", "{\"slots\":[]}")]
+    [InlineData("history", "history", "{\"slots\":[]}")]
+    public async Task Read_modes_are_forwarded(string mode, string property, string payload)
     {
         _upstream
             .Given(Request.Create().WithPath("/api").UsingGet())
-            .RespondWith(Response.Create().WithStatusCode(200).WithBody("""{"status": true}"""));
+            .RespondWith(
+                Response.Create().WithStatusCode(200).WithBody($$"""{"{{property}}":{{payload}}}""")
+            );
 
         var response = await _client.GetAsync(
             $"/sabnzbd/sab/api?mode={mode}&apikey=secret-key&output=json",
@@ -62,10 +76,10 @@ public sealed class SabnzbdPassThroughTests : IDisposable
         );
 
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
-        Assert.Equal(
-            """{"status": true}""",
+        using var json = JsonDocument.Parse(
             await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken)
         );
+        Assert.True(json.RootElement.TryGetProperty(property, out _));
 
         var received = Assert.Single(_upstream.LogEntries)!;
         Assert.Equal("/api", received.RequestMessage!.Path);
@@ -103,29 +117,29 @@ public sealed class SabnzbdPassThroughTests : IDisposable
 
         var received = Assert.Single(_upstream.LogEntries)!;
         Assert.Equal("addfile", received.RequestMessage!.Query!["mode"].Single());
-        Assert.Equal("movies", received.RequestMessage!.Query!["cat"].Single());
+        Assert.Equal("shared", received.RequestMessage!.Query!["cat"].Single());
         Assert.Equal("-100", received.RequestMessage!.Query!["priority"].Single());
         var body = received.RequestMessage!.Body!;
         Assert.Contains("movie.nzb", body);
         Assert.Contains("<nzb>fake-nzb-content</nzb>", body);
     }
 
-    [Fact]
-    public async Task Queue_delete_parameters_pass_through()
+    [Theory]
+    [InlineData("queue&name=delete&del_files=1", HttpStatusCode.OK)]
+    [InlineData("history&name=delete&del_files=1", HttpStatusCode.OK)]
+    [InlineData("retry", HttpStatusCode.BadRequest)]
+    public async Task Unowned_lifecycle_requests_are_not_forwarded(
+        string operation,
+        HttpStatusCode expected
+    )
     {
-        _upstream
-            .Given(Request.Create().WithPath("/api").UsingGet())
-            .RespondWith(Response.Create().WithStatusCode(200).WithBody("""{"status": true}"""));
-
-        await _client.GetAsync(
-            "/sabnzbd/sab/api?mode=queue&name=delete&del_files=1&value=SABnzbd_nzo_abc123&apikey=k&output=json",
+        using var response = await _client.GetAsync(
+            $"/sabnzbd/sab/api?mode={operation}&value=unowned&apikey=k&output=json",
             TestContext.Current.CancellationToken
         );
 
-        var received = Assert.Single(_upstream.LogEntries)!;
-        Assert.Equal("delete", received.RequestMessage!.Query!["name"].Single());
-        Assert.Equal("1", received.RequestMessage!.Query!["del_files"].Single());
-        Assert.Equal("SABnzbd_nzo_abc123", received.RequestMessage!.Query!["value"].Single());
+        Assert.Equal(expected, response.StatusCode);
+        Assert.Empty(_upstream.LogEntries);
     }
 
     [Theory]

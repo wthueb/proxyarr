@@ -33,11 +33,141 @@ public sealed class SabnzbdApiClient(HttpClient http, string upstream, string ap
         return (response.StatusCode, body);
     }
 
-    /// <summary>True when the job still exists upstream (queue or history).</summary>
-    public async Task<bool> JobIsLiveAsync(string nzoId, CancellationToken cancellationToken)
+    internal async Task<SabnzbdJobStatus?> ReadJobAsync(
+        string mode,
+        string nzoId,
+        CancellationToken ct,
+        bool archived = false
+    )
     {
-        return await ExistsInAsync("queue", nzoId, cancellationToken)
-            || await ExistsInAsync("history", nzoId, cancellationToken);
+        if (string.IsNullOrWhiteSpace(apiKey))
+        {
+            throw new SabnzbdAuthenticationException();
+        }
+
+        var query =
+            $"mode={mode}&nzo_ids={Uri.EscapeDataString(nzoId)}&start=0&limit=1&output=json&apikey={Uri.EscapeDataString(apiKey)}";
+        var (status, body) = await SendAsync(
+            HttpMethod.Get,
+            archived ? query + "&archive=1" : query,
+            null,
+            ct
+        );
+        if (status is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+        {
+            throw new SabnzbdAuthenticationException();
+        }
+
+        if (status is < HttpStatusCode.OK or >= HttpStatusCode.MultipleChoices)
+        {
+            throw new IOException("SABnzbd did not return a successful job lookup.");
+        }
+
+        using var json = JsonDocument.Parse(body);
+        if (
+            !json.RootElement.TryGetProperty(mode, out var listing)
+            || !listing.TryGetProperty("slots", out var slots)
+            || slots.ValueKind != JsonValueKind.Array
+            || slots.GetArrayLength() > 1
+        )
+        {
+            throw new IOException("SABnzbd did not return a targeted job listing.");
+        }
+
+        if (slots.GetArrayLength() == 0)
+        {
+            return null;
+        }
+
+        var slot = slots[0];
+        if (!slot.TryGetProperty("nzo_id", out var id) || id.GetString() != nzoId)
+        {
+            throw new IOException("SABnzbd returned an unrelated job.");
+        }
+
+        return new SabnzbdJobStatus(
+            slot.TryGetProperty("status", out var state) ? state.GetString() : null,
+            slot.TryGetProperty("storage", out var storage) ? storage.GetString() : null
+        );
+    }
+
+    public static bool ResultSucceeded(string body) => ParseResultStatus(body) is true;
+
+    internal static bool? ParseResultStatus(string body)
+    {
+        try
+        {
+            using var json = JsonDocument.Parse(body);
+            return
+                json.RootElement.ValueKind == JsonValueKind.Object
+                && json.RootElement.TryGetProperty("status", out var status)
+                && status.ValueKind is JsonValueKind.True or JsonValueKind.False
+                ? status.GetBoolean()
+                : null;
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    public async Task<bool?> JobIsLiveAuthoritativeAsync(string nzoId, CancellationToken ct)
+    {
+        var queue = await ExistsAuthoritativelyAsync("queue", nzoId, ct);
+        if (queue == true)
+        {
+            return true;
+        }
+
+        var history = await ExistsAuthoritativelyAsync("history", nzoId, ct);
+        return history == true ? true
+            : queue == false && history == false ? false
+            : null;
+    }
+
+    private async Task<bool?> ExistsAuthoritativelyAsync(
+        string mode,
+        string nzoId,
+        CancellationToken ct
+    )
+    {
+        var query =
+            $"mode={mode}&nzo_ids={Uri.EscapeDataString(nzoId)}&start=0&limit=0&output=json&apikey={Uri.EscapeDataString(apiKey)}";
+        var (status, body) = await SendAsync(HttpMethod.Get, query, null, ct);
+        if (status is < HttpStatusCode.OK or >= HttpStatusCode.MultipleChoices)
+        {
+            return null;
+        }
+
+        try
+        {
+            using var json = JsonDocument.Parse(body);
+            if (
+                !json.RootElement.TryGetProperty(mode, out var container)
+                || !container.TryGetProperty("slots", out var slots)
+                || slots.ValueKind != JsonValueKind.Array
+            )
+            {
+                return null;
+            }
+
+            if (
+                slots
+                    .EnumerateArray()
+                    .Any(slot =>
+                        slot.TryGetProperty("nzo_id", out var id) && id.GetString() == nzoId
+                    )
+            )
+            {
+                return true;
+            }
+
+            return slots.GetArrayLength() == 0 ? false : null;
+        }
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException)
+        {
+            return null;
+        }
     }
 
     public static IReadOnlyList<string> ParseNzoIds(string body)
@@ -64,50 +194,11 @@ public sealed class SabnzbdApiClient(HttpClient http, string upstream, string ap
 
         return [];
     }
-
-    private async Task<bool> ExistsInAsync(
-        string mode,
-        string nzoId,
-        CancellationToken cancellationToken
-    )
-    {
-        var query =
-            $"mode={mode}&nzo_ids={Uri.EscapeDataString(nzoId)}&output=json"
-            + $"&apikey={Uri.EscapeDataString(apiKey)}";
-        using var request = new HttpRequestMessage(HttpMethod.Get, $"{upstream}/api?{query}");
-        using var response = await http.SendAsync(request, cancellationToken);
-        if (!response.IsSuccessStatusCode)
-        {
-            return false;
-        }
-
-        var body = await response.Content.ReadAsStringAsync(cancellationToken);
-        try
-        {
-            using var json = JsonDocument.Parse(body);
-            if (!json.RootElement.TryGetProperty(mode, out var container))
-            {
-                return false;
-            }
-
-            if (
-                !container.TryGetProperty("slots", out var slots)
-                || slots.ValueKind != JsonValueKind.Array
-            )
-            {
-                return false;
-            }
-
-            return slots
-                .EnumerateArray()
-                .Any(slot => slot.TryGetProperty("nzo_id", out var id) && id.GetString() == nzoId);
-        }
-        catch (JsonException)
-        {
-            return false;
-        }
-    }
 }
+
+internal sealed record SabnzbdJobStatus(string? Status, string? Storage);
+
+internal sealed class SabnzbdAuthenticationException : Exception;
 
 /// <summary>Builds a <see cref="SabnzbdApiClient"/> for one request, wiring in its apikey.</summary>
 public sealed class SabnzbdApiClientFactory(IHttpClientFactory httpClientFactory)

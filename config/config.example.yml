@@ -60,9 +60,14 @@ clients:
     upstreams:
       - name: main
         url: http://localhost:8085/sabnzbd
-        # path_mappings:
-        #   - from: /downloads
-        #     to: /proxyarr/sab-main
+        # Required: mount one parent containing both completed/ and .proxyarr-staging/.
+        staging:
+          local_root: /data/downloads/sabnzbd/.proxyarr-staging
+          reported_root: /proxyarr/sab-main/.proxyarr-staging
+          shared_uid: 1000  # Match the UID running Proxyarr, SABnzbd and Arr.
+          source_paths:
+            - from: /downloads/completed
+              to: /data/downloads/sabnzbd/completed
 
     groups:
       - name: radarr
@@ -87,5 +92,5 @@ clients:
         upstream: main
         group: sonarr
 
-# Omit an instance's `group` to disable deduplication. It is a byte-identical
-# pass-through unless its upstream explicitly configures `path_mappings`.
+# SABnzbd instances require a group. qBittorrent instances without a group are
+# pass-through unless their upstream configures `path_mappings`.

@@ -5,6 +5,8 @@ server:
 logging:
   level: debug
 
+database: /data/sabnzbd/proxyarr.db
+
 # Two qBittorrent-pointing prefixes form a dedup group against the one
 # qBittorrent, so adding the same torrent through /qbittorrent/radarr and
 # /qbittorrent/sonarr lands a single torrent tagged with both instance names.
@@ -30,6 +32,16 @@ clients:
     upstreams:
       - name: main
         url: http://sabnzbd:8080
+        staging:
+          local_root: /data/sabnzbd/Downloads/.proxyarr-staging
+          reported_root: /data/sabnzbd/Downloads/.proxyarr-staging
+          shared_uid: 1654
+          source_paths:
+            - from: /config/Downloads/complete
+              to: /data/sabnzbd/Downloads/complete
+    groups:
+      - name: shared
     instances:
-      - name: direct
+      - name: sonarr
         upstream: main
+        group: shared

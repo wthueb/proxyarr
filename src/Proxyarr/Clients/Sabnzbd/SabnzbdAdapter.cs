@@ -8,7 +8,7 @@ namespace Proxyarr.Clients.Sabnzbd;
 /// than paths. The modes mirror what Radarr 6.4.4.10685 and Sonarr 4.0.20.3014 use, see
 /// src/NzbDrone.Core/Download/Clients/Sabnzbd/SabnzbdProxy.cs in each project.
 /// </summary>
-public sealed class SabnzbdAdapter(SabnzbdDedupe dedupe, SabnzbdPathRewriter pathRewriter)
+public sealed class SabnzbdAdapter(SabnzbdDedupe dedupe, SabnzbdStagedLifecycle lifecycle)
     : IDownloadClientAdapter
 {
     /// <remarks>
@@ -30,36 +30,17 @@ public sealed class SabnzbdAdapter(SabnzbdDedupe dedupe, SabnzbdPathRewriter pat
 
     public string Type => "sabnzbd";
 
-    public IReadOnlyList<ProxyRoute> GetRoutes(ClientInstanceConfig instance)
-    {
-        if (instance.DedupeEnabled)
-        {
-            return
-            [
-                new(
-                    "/api",
-                    ["GET", "POST"],
-                    Validate: ValidateMode,
-                    OnRequest: dedupe.OnRequestAsync,
-                    TransformRequest: dedupe.TransformRequestAsync,
-                    TransformResponse: dedupe.TransformResponseAsync
-                ),
-            ];
-        }
-
-        return SabnzbdPathRewriter.Enabled(instance)
-            ?
-            [
-                new(
-                    "/api",
-                    ["GET", "POST"],
-                    Validate: ValidateMode,
-                    TransformRequest: pathRewriter.StripAcceptEncodingAsync,
-                    TransformResponse: pathRewriter.TransformResponseAsync
-                ),
-            ]
-            : [new("/api", ["GET", "POST"], ValidateMode)];
-    }
+    public IReadOnlyList<ProxyRoute> GetRoutes(ClientInstanceConfig instance) =>
+        [
+            new(
+                "/api",
+                ["GET", "POST"],
+                Validate: ValidateMode,
+                OnRequest: lifecycle.OnRequestAsync,
+                TransformRequest: SabnzbdDedupe.TransformRequestAsync,
+                TransformResponse: dedupe.TransformResponseAsync
+            ),
+        ];
 
     private static IResult? ValidateMode(HttpRequest request)
     {

@@ -72,7 +72,10 @@ public static class DownloadClientEndpoints
                 }
             );
         services.AddSingleton<SabnzbdApiClientFactory>();
-        services.AddSingleton<SabnzbdPathRewriter>();
+        services.AddSingleton<SabnzbdStagingStore>();
+        services.AddSingleton<IStagingFileSystem, StagingFileSystem>();
+        services.AddSingleton<SabnzbdStagingService>();
+        services.AddSingleton<SabnzbdStagedLifecycle>();
         services.AddSingleton<SabnzbdDedupe>();
 
         services.AddSingleton<IDownloadClientAdapter, QBittorrentAdapter>();
@@ -97,13 +100,15 @@ public static class DownloadClientEndpoints
         // Initialize the SABnzbd claim store up front (runs migrations) so a bad database path fails
         // at startup rather than on the first NZB add.
         if (
-            config.ResolvedClients.Any(instance =>
-                instance.Type.Equals("sabnzbd", StringComparison.OrdinalIgnoreCase)
-                && instance.DedupeEnabled
-            )
+            File.Exists(config.Database)
+            || config.ResolvedClients.Any(instance => instance.Type == "sabnzbd")
         )
         {
             app.Services.GetRequiredService<ClaimStore>()
+                .InitializeAsync()
+                .GetAwaiter()
+                .GetResult();
+            app.Services.GetRequiredService<SabnzbdStagingService>()
                 .InitializeAsync()
                 .GetAwaiter()
                 .GetResult();

@@ -133,67 +133,14 @@ public sealed class ClaimStore(
         else
         {
             existing.Category = category;
+            if (existing.ReleasedAt is not null)
+            {
+                existing.ReleasedAt = null;
+                existing.Attempt++;
+            }
         }
 
         await db.SaveChangesAsync(cancellationToken);
-    }
-
-    /// <summary>Removes an instance's claim, returning how many claims remain on the job.</summary>
-    public async Task<int> RemoveClaimAsync(
-        string groupKey,
-        string nzoId,
-        string instance,
-        CancellationToken cancellationToken
-    )
-    {
-        await using var db = await factory.CreateDbContextAsync(cancellationToken);
-        await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
-
-        var job = await db
-            .Jobs.Include(entity => entity.Claims)
-            .FirstOrDefaultAsync(
-                entity => entity.GroupKey == groupKey && entity.NzoId == nzoId,
-                cancellationToken
-            );
-        if (job is null)
-        {
-            await transaction.CommitAsync(cancellationToken);
-            return 0;
-        }
-
-        var claim = job.Claims.FirstOrDefault(entity =>
-            entity.Instance.Equals(instance, StringComparison.OrdinalIgnoreCase)
-        );
-        if (claim is not null)
-        {
-            job.Claims.Remove(claim);
-            await db.SaveChangesAsync(cancellationToken);
-        }
-
-        await transaction.CommitAsync(cancellationToken);
-        return job.Claims.Count;
-    }
-
-    public async Task DeleteJobAsync(int jobId, CancellationToken cancellationToken)
-    {
-        await using var db = await factory.CreateDbContextAsync(cancellationToken);
-        await db.Jobs.Where(job => job.Id == jobId).ExecuteDeleteAsync(cancellationToken);
-    }
-
-    public async Task UpdateNzoIdAsync(
-        string groupKey,
-        string oldNzoId,
-        string newNzoId,
-        CancellationToken cancellationToken
-    )
-    {
-        await using var db = await factory.CreateDbContextAsync(cancellationToken);
-        await db
-            .Jobs.Where(job => job.GroupKey == groupKey && job.NzoId == oldNzoId)
-            .ExecuteUpdateAsync(
-                setter => setter.SetProperty(job => job.NzoId, newNzoId),
-                cancellationToken
-            );
     }
 
     /// <summary>Maps each requested nzo_id the instance still claims to the category it sent at add time.</summary>
@@ -213,6 +160,7 @@ public sealed class ClaimStore(
         var rows = await db
             .Claims.Where(claim =>
                 claim.Instance == instance
+                && claim.ReleasedAt == null
                 && claim.Job.GroupKey == groupKey
                 && nzoIds.Contains(claim.Job.NzoId)
             )
@@ -233,40 +181,13 @@ public sealed class ClaimStore(
         await using var db = await factory.CreateDbContextAsync(cancellationToken);
         return await db
             .Claims.Where(claim =>
-                claim.Instance == instance && claim.Job.GroupKey == groupKey && claim.Category != ""
+                claim.Instance == instance
+                && claim.ReleasedAt == null
+                && claim.Job.GroupKey == groupKey
+                && claim.Category != ""
             )
             .Select(claim => claim.Category)
             .Distinct()
             .ToListAsync(cancellationToken);
-    }
-
-    /// <summary>
-    /// Touches <c>LastSeenAt</c> for the nzo_ids seen in a listing and drops any job in the group not
-    /// seen anywhere for <paramref name="graceWindow"/> — self-heals rows orphaned outside the proxy.
-    /// </summary>
-    public async Task ReconcileAsync(
-        string groupKey,
-        IReadOnlyCollection<string> seenNzoIds,
-        TimeSpan graceWindow,
-        CancellationToken cancellationToken
-    )
-    {
-        await using var db = await factory.CreateDbContextAsync(cancellationToken);
-        var now = DateTime.UtcNow;
-
-        if (seenNzoIds.Count > 0)
-        {
-            await db
-                .Jobs.Where(job => job.GroupKey == groupKey && seenNzoIds.Contains(job.NzoId))
-                .ExecuteUpdateAsync(
-                    setter => setter.SetProperty(job => job.LastSeenAt, now),
-                    cancellationToken
-                );
-        }
-
-        var cutoff = now - graceWindow;
-        await db
-            .Jobs.Where(job => job.GroupKey == groupKey && job.LastSeenAt < cutoff)
-            .ExecuteDeleteAsync(cancellationToken);
     }
 }
