@@ -140,15 +140,13 @@ public sealed class SabnzbdDedupe(
             if (
                 slots[index] is JsonObject slot
                 && slot["nzo_id"]?.GetValue<string>() is { } id
-                && claimed.TryGetValue(id, out var category)
+                && claimed.ContainsKey(id)
             )
             {
-                slot[categoryField] = category;
+                continue;
             }
-            else
-            {
-                slots.RemoveAt(index);
-            }
+
+            slots.RemoveAt(index);
         }
 
         if (
@@ -171,19 +169,22 @@ public sealed class SabnzbdDedupe(
                 .OrderBy(slot => slot["nzo_id"]!.GetValue<string>(), StringComparer.Ordinal)
         )
         {
+            var id = slot["nzo_id"]!.GetValue<string>();
             slot.Remove("path");
             slot.Remove("download_path");
             slot["storage"] =
                 slot["status"]?.GetValue<string>() == "Completed"
                     ? await staging.StorageAsync(
                         instance,
-                        slot["nzo_id"]!.GetValue<string>(),
+                        id,
                         slot["storage"]?.GetValue<string>() ?? "",
                         slot["name"]?.GetValue<string>() ?? "",
+                        slot[categoryField]?.GetValue<string>(),
                         lease,
                         ct
                     )
                     : "";
+            slot[categoryField] = claimed[id];
         }
 
         if (listing["noofslots"] is JsonValue current)

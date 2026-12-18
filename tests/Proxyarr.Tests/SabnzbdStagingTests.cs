@@ -28,6 +28,7 @@ public sealed class SabnzbdStagingTests : IDisposable
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
     private string _storage = "/downloads/completed/Release α";
     private string _title = "Unrelated job title";
+    private string _upstreamCategory = "tv";
     private IStagingFileSystem? _filesystem;
 
     public SabnzbdStagingTests()
@@ -137,6 +138,88 @@ public sealed class SabnzbdStagingTests : IDisposable
         Assert.True(File.Exists(library1));
         Assert.True(File.Exists(library2));
         Assert.Equal(1, Requests("addfile"));
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    public async Task File_history_storage_prunes_only_the_empty_named_release_folder(
+        bool otherFiles,
+        bool restartBeforeDelete
+    )
+    {
+        Directory.Delete(Path.Combine(Release, "Subs"), recursive: true);
+        var sourceFile = Path.Combine(Release, "Different file name.mkv");
+        File.Move(Path.Combine(Release, "Release α.mkv"), sourceFile);
+        _storage += "/Different file name.mkv";
+        _title = "Release α";
+        History();
+        await Add("one");
+        await Add("two");
+        var libraryFile = Path.Combine(_root, "library.mkv");
+        File.Move(await Storage("one"), libraryFile);
+        await Delete("one");
+        Assert.True(File.Exists(sourceFile));
+
+        var extra = Path.Combine(Release, "untracked.txt");
+        if (otherFiles)
+        {
+            await File.WriteAllTextAsync(extra, "keep", Ct);
+        }
+        if (restartBeforeDelete)
+        {
+            Restart();
+            File.Delete(sourceFile);
+        }
+
+        await Delete("two");
+        Assert.False(File.Exists(sourceFile));
+        Assert.Equal(otherFiles, Directory.Exists(Release));
+        Assert.Equal(otherFiles, File.Exists(extra));
+        Assert.True(Directory.Exists(Source));
+        Assert.Equal("video", await File.ReadAllTextAsync(libraryFile, Ct));
+    }
+
+    [Fact]
+    public async Task Final_delete_can_identify_an_empty_release_folder_without_a_prior_listing()
+    {
+        Directory.Delete(Path.Combine(Release, "Subs"), recursive: true);
+        _storage += "/Release α.mkv";
+        _title = "Release α";
+        History();
+        await Add("one");
+        await Delete("one");
+        Assert.False(Directory.Exists(Release));
+        Assert.True(Directory.Exists(Source));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task File_history_storage_does_not_prune_a_matching_category_or_source_root(
+        bool sourceRoot
+    )
+    {
+        var parent = sourceRoot ? Source : Release;
+        var original = Path.Combine(parent, "direct-file.mkv");
+        await File.WriteAllTextAsync(original, "video", Ct);
+        Directory.Delete(sourceRoot ? Release : Path.Combine(Release, "Subs"), recursive: true);
+        if (!sourceRoot)
+        {
+            File.Delete(Path.Combine(Release, "Release α.mkv"));
+            _upstreamCategory = "Release α";
+        }
+
+        _title = Path.GetFileName(parent);
+        _storage = sourceRoot
+            ? "/downloads/completed/direct-file.mkv"
+            : _storage + "/direct-file.mkv";
+        History();
+        await Add("one");
+        Assert.EndsWith("/direct-file.mkv", await Storage("one"));
+        await Delete("one");
+        Assert.Empty(Directory.GetFileSystemEntries(parent));
     }
 
     [Fact]
@@ -354,8 +437,10 @@ public sealed class SabnzbdStagingTests : IDisposable
         Assert.Equal(1, DeleteRequests);
     }
 
-    [Fact]
-    public async Task Startup_finishes_removing_a_partially_cleaned_original_quarantine()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Startup_finishes_removing_a_partially_cleaned_original_quarantine(bool legacy)
     {
         await Add("one");
         DeleteStub(false, 502);
@@ -374,8 +459,16 @@ public sealed class SabnzbdStagingTests : IDisposable
             await db.SaveChangesAsync(Ct);
         }
 
-        Directory.Move(Release, quarantine);
-        File.Delete(Path.Combine(quarantine, "Release α.mkv"));
+        var destination = quarantine;
+        if (!legacy)
+        {
+            quarantine += ".holding";
+            Directory.CreateDirectory(quarantine);
+            destination = Path.Combine(quarantine, "payload");
+        }
+
+        Directory.Move(Release, destination);
+        File.Delete(Path.Combine(destination, "Release α.mkv"));
         Restart();
         Assert.False(Directory.Exists(quarantine));
         Assert.False(Directory.Exists(Release));
@@ -590,6 +683,36 @@ public sealed class SabnzbdStagingTests : IDisposable
         Assert.Equal(StagingViewState.Ready, (await read.StagingViews.SingleAsync(Ct)).State);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Startup_rebuilds_an_unpublished_view_in_the_final_directory(bool legacy)
+    {
+        await Add("one");
+        var path = await Storage("one");
+        var view = Path.GetDirectoryName(path)!;
+        File.Delete(Path.Combine(view, ".proxyarr-complete"));
+        File.Delete(Path.Combine(path, "Release α.mkv"));
+        if (legacy)
+        {
+            Directory.Move(view, view + ".preparing");
+        }
+
+        await using (var db = await Db())
+        {
+            await db.StagingViews.ExecuteUpdateAsync(
+                set => set.SetProperty(view => view.State, StagingViewState.Preparing),
+                Ct
+            );
+        }
+
+        Restart();
+        Assert.False(Directory.Exists(view));
+        Assert.False(Directory.Exists(view + ".preparing"));
+        Assert.Equal(path, await Storage("one"));
+        Assert.True(File.Exists(Path.Combine(path, "Release α.mkv")));
+    }
+
     [Fact]
     public void Explicit_shared_uid_must_match_the_runtime_uid()
     {
@@ -656,7 +779,7 @@ public sealed class SabnzbdStagingTests : IDisposable
     [InlineData(false)]
     [InlineData(true)]
     public async Task Interrupted_preparation_or_publication_is_recoverable_without_an_unstaged_response(
-        bool afterRename
+        bool afterPublication
     )
     {
         await Add("one");
@@ -664,16 +787,16 @@ public sealed class SabnzbdStagingTests : IDisposable
         _factory.Dispose();
         _filesystem = new FaultFileSystem
         {
-            BeforePublish = !afterRename,
-            AfterPublish = afterRename,
+            BeforePublish = !afterPublication,
+            AfterPublish = afterPublication,
         };
         Start();
         var failed = await _http.GetAsync("/sabnzbd/one/api?mode=history&apikey=test-key", Ct);
         Assert.Equal(HttpStatusCode.ServiceUnavailable, failed.StatusCode);
         Assert.DoesNotContain("/downloads", await failed.Content.ReadAsStringAsync(Ct));
         var readyFiles = Directory.GetFiles(Staging, "*.mkv", SearchOption.AllDirectories);
-        Assert.Equal(afterRename ? 1 : 0, readyFiles.Length);
-        if (afterRename)
+        Assert.Equal(afterPublication ? 1 : 0, readyFiles.Length);
+        if (afterPublication)
         {
             File.Delete(Assert.Single(readyFiles));
         }
@@ -681,7 +804,7 @@ public sealed class SabnzbdStagingTests : IDisposable
         _filesystem = null;
         Restart();
         var path = await Storage("one");
-        Assert.Equal(!afterRename, File.Exists(Path.Combine(path, "Release α.mkv")));
+        Assert.Equal(!afterPublication, File.Exists(Path.Combine(path, "Release α.mkv")));
     }
 
     [Fact]
@@ -957,7 +1080,7 @@ public sealed class SabnzbdStagingTests : IDisposable
                         new JsonObject
                         {
                             ["nzo_id"] = id,
-                            ["category"] = "tv",
+                            ["category"] = _upstreamCategory,
                             ["status"] = status,
                             ["storage"] = _storage,
                             ["path"] = "/upstream/incomplete/release",
