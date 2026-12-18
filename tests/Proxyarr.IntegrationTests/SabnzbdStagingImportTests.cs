@@ -1,4 +1,5 @@
 using System.Net.Http.Json;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json.Nodes;
 using DotNet.Testcontainers.Builders;
@@ -21,12 +22,23 @@ public sealed class SabnzbdStagingImportTests(StagingImportImageFixture image)
     private const string Title = "Proxyarr.Fixture.S01E01.1080p.WEB-DL-TEST";
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
+    [DllImport("libc", EntryPoint = "geteuid")]
+    private static extern uint GetEffectiveUserId();
+
+    [DllImport("libc", EntryPoint = "getegid")]
+    private static extern uint GetEffectiveGroupId();
+
     [Theory]
     [InlineData("one")]
     [InlineData("two")]
-    public async Task Two_real_Sonarr_instances_move_the_same_download_in_either_order_across_a_proxy_restart(
+    public Task Two_real_Sonarr_instances_move_the_same_download_in_either_order_across_a_proxy_restart(
         string first
-    )
+    ) => RunWithStorageAsync(first, movie: false);
+
+    [Fact]
+    public Task Radarr_normal_import_and_cleanup_smoke() => RunWithStorageAsync("one", movie: true);
+
+    private async Task RunWithStorageAsync(string first, bool movie)
     {
         Assert.SkipWhen(image.SkipReason is not null, image.SkipReason ?? "Docker unavailable");
         var root = Path.Combine(
@@ -34,39 +46,35 @@ public sealed class SabnzbdStagingImportTests(StagingImportImageFixture image)
             "proxyarr-import-" + Guid.NewGuid().ToString("N")
         );
         Directory.CreateDirectory(root);
+        var failed = false;
         try
         {
-            await RunAsync(root, first);
+            await RunAsync(root, first, movie);
+        }
+        catch
+        {
+            failed = true;
+            throw;
         }
         finally
         {
-            SqliteConnection.ClearAllPools();
-            Directory.Delete(root, true);
+            try
+            {
+                SqliteConnection.ClearAllPools();
+                Directory.Delete(root, true);
+            }
+            catch (Exception ex) when (failed && ex is IOException or UnauthorizedAccessException)
+            {
+                TestContext.Current.AddWarning($"Could not clean up {root}: {ex.Message}");
+            }
         }
     }
 
-    [Fact]
-    public async Task Radarr_normal_import_and_cleanup_smoke()
+    private async Task RunAsync(string root, string first, bool movie)
     {
-        Assert.SkipWhen(image.SkipReason is not null, image.SkipReason ?? "Docker unavailable");
-        var root = Path.Combine(
-            OperatingSystem.IsMacOS() ? "/private/tmp" : Path.GetTempPath(),
-            "proxyarr-radarr-import-" + Guid.NewGuid().ToString("N")
-        );
-        Directory.CreateDirectory(root);
-        try
-        {
-            await RunAsync(root, "one", movie: true);
-        }
-        finally
-        {
-            SqliteConnection.ClearAllPools();
-            Directory.Delete(root, true);
-        }
-    }
-
-    private async Task RunAsync(string root, string first, bool movie = false)
-    {
+        var hostUid = OperatingSystem.IsLinux() ? GetEffectiveUserId() : 0;
+        var (uid, gid) = hostUid == 0 ? (1000u, 1000u) : (hostUid, GetEffectiveGroupId());
+        var containerUser = $"{uid}:{gid}";
         var title = movie ? "Proxyarr.Fixture.2020.1080p.WEB-DL-TEST" : Title;
         using var sab = WireMockServer.Start();
         await TestcontainersSettings.ExposeHostPortsAsync((ushort)sab.Port);
@@ -105,7 +113,7 @@ public sealed class SabnzbdStagingImportTests(StagingImportImageFixture image)
                 "linuxserver/ffmpeg@sha256:3e1ca03bff209d3a167a00c1eef86d589fe471ebf99e4030baeeb72a5b015ae9"
             )
                 .WithBindMount(root, "/data")
-                .WithCreateParameterModifier(parameters => parameters.User = "1000:1000")
+                .WithCreateParameterModifier(parameters => parameters.User = containerUser)
                 .WithEntrypoint("/bin/sh")
                 .WithCommand("-c", "sleep infinity")
                 .Build()
@@ -208,7 +216,7 @@ public sealed class SabnzbdStagingImportTests(StagingImportImageFixture image)
                     staging:
                       local_root: /data/staging
                       reported_root: /data/staging
-                      shared_uid: 1000
+                      shared_uid: {uid}
                       source_paths:
                         - from: /sab/completed
                           to: /data/completed
@@ -230,7 +238,7 @@ public sealed class SabnzbdStagingImportTests(StagingImportImageFixture image)
             .WithNetworkAliases("proxyarr")
             .WithBindMount(root, "/data")
             .WithEnvironment("PROXYARR_CONFIG", "/data/proxy/config.yml")
-            .WithCreateParameterModifier(parameters => parameters.User = "1000:1000")
+            .WithCreateParameterModifier(parameters => parameters.User = containerUser)
             .WithPortBinding(8484, true)
             .WithWaitStrategy(
                 Wait.ForUnixContainer()
@@ -266,8 +274,8 @@ public sealed class SabnzbdStagingImportTests(StagingImportImageFixture image)
             response.EnsureSuccessStatusCode();
         }
 
-        await using var one = Arr(root, "one", network, movie);
-        await using var two = Arr(root, "two", network, movie);
+        await using var one = Arr(root, "one", network, movie, uid, gid);
+        await using var two = Arr(root, "two", network, movie, uid, gid);
         try
         {
             await Task.WhenAll(one.StartAsync(Ct), two.StartAsync(Ct));
@@ -353,7 +361,14 @@ public sealed class SabnzbdStagingImportTests(StagingImportImageFixture image)
         }
     }
 
-    private static IContainer Arr(string root, string instance, INetwork network, bool movie)
+    private static IContainer Arr(
+        string root,
+        string instance,
+        INetwork network,
+        bool movie,
+        uint uid,
+        uint gid
+    )
     {
         ushort port = movie ? (ushort)7878 : (ushort)8989;
         File.WriteAllText(
@@ -368,8 +383,8 @@ public sealed class SabnzbdStagingImportTests(StagingImportImageFixture image)
             .WithNetwork(network)
             .WithBindMount(root, "/data")
             .WithBindMount(root + "/" + instance, "/config")
-            .WithEnvironment("PUID", "1000")
-            .WithEnvironment("PGID", "1000")
+            .WithEnvironment("PUID", uid.ToString())
+            .WithEnvironment("PGID", gid.ToString())
             .WithPortBinding(port, true)
             .WithWaitStrategy(
                 Wait.ForUnixContainer()
