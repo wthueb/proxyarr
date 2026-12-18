@@ -28,7 +28,7 @@ jobs:
 
   pull-request-title:
     name: Validate pull request title
-    if: github.event_name == 'pull_request_target'
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     permissions:
       pull-requests: read
