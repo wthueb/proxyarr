@@ -87,7 +87,9 @@ public sealed class SabnzbdApiClient(HttpClient http, string upstream, string ap
 
         return new SabnzbdJobStatus(
             slot.TryGetProperty("status", out var state) ? state.GetString() : null,
-            slot.TryGetProperty("storage", out var storage) ? storage.GetString() : null
+            slot.TryGetProperty("storage", out var storage) ? storage.GetString() : null,
+            slot.TryGetProperty("name", out var title) ? title.GetString() : null,
+            slot.TryGetProperty("category", out var category) ? category.GetString() : null
         );
     }
 
@@ -196,7 +198,12 @@ public sealed class SabnzbdApiClient(HttpClient http, string upstream, string ap
     }
 }
 
-internal sealed record SabnzbdJobStatus(string? Status, string? Storage);
+internal sealed record SabnzbdJobStatus(
+    string? Status,
+    string? Storage,
+    string? Title,
+    string? Category
+);
 
 internal sealed class SabnzbdAuthenticationException : Exception;
 

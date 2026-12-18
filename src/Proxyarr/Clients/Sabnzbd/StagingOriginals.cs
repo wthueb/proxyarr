@@ -9,23 +9,29 @@ internal sealed record CompletedOriginal(
     string ParentIdentity,
     string Token,
     OriginalEntry Root,
-    Dictionary<string, OriginalEntry> Entries
+    Dictionary<string, OriginalEntry> Entries,
+    string? ReleaseContainerIdentity = null
 );
 
 internal sealed record OriginalEntry(bool Directory, string Identity);
 
 internal static class StagingOriginals
 {
+    private const string QuarantinedPayload = "payload";
+
     public static CompletedOriginal? Capture(
         SabnzbdStagingConfig config,
         int generation,
-        string storage
+        string storage,
+        string? title,
+        string? category
     )
     {
         var path = StagingFileSystem.MapStorage(config, storage);
         var name = Path.GetFileName(path);
         StagingFileSystem.SafeName(name);
-        using var parent = UnixDirectory.OpenOptional(Path.GetDirectoryName(path)!);
+        var parentPath = Path.GetDirectoryName(path)!;
+        using var parent = UnixDirectory.OpenOptional(parentPath);
         if (parent is null || !parent.Exists(name))
         {
             return null;
@@ -48,8 +54,38 @@ internal static class StagingOriginals
             parent.DirectoryIdentity,
             Guid.NewGuid().ToString("N"),
             root,
-            entries
+            entries,
+            ReleaseContainerIdentity(config, parentPath, parent, title, category)
         );
+    }
+
+    private static string? ReleaseContainerIdentity(
+        SabnzbdStagingConfig config,
+        string path,
+        UnixDirectory directory,
+        string? title,
+        string? category
+    )
+    {
+        var name = Path.GetFileName(path);
+        if (
+            title != name
+            || string.Equals(name, category, StringComparison.OrdinalIgnoreCase)
+            || StagingFileSystem.IsSourceRootOrAncestor(config, path)
+        )
+        {
+            return null;
+        }
+
+        using var container = UnixDirectory.Open(Path.GetDirectoryName(path)!);
+        using var candidate = container.Child(name);
+        if (!directory.SameDirectory(candidate))
+        {
+            throw new IOException("Completed release directory was replaced before capture.");
+        }
+
+        EnsureSameDevice(container, new OriginalEntry(true, directory.DirectoryIdentity));
+        return container.DirectoryIdentity;
     }
 
     public static void Delete(SabnzbdStagingConfig config, CompletedOriginal original)
@@ -61,9 +97,8 @@ internal static class StagingOriginals
             );
         }
 
-        var name = Path.GetFileName(original.Path);
-        var quarantine = $".proxyarr-original-{Guid.ParseExact(original.Token, "N"):N}";
-        using var parent = UnixDirectory.OpenOptional(Path.GetDirectoryName(original.Path)!);
+        var parentPath = Path.GetDirectoryName(original.Path)!;
+        using var parent = UnixDirectory.OpenOptional(parentPath);
         if (parent is null)
         {
             return;
@@ -76,28 +111,74 @@ internal static class StagingOriginals
             );
         }
 
-        if (!parent.Exists(quarantine))
+        DeleteOriginal(parent, original);
+
+        if (
+            original.ReleaseContainerIdentity is { } expectedContainer
+            && !StagingFileSystem.IsSourceRootOrAncestor(config, parentPath)
+        )
         {
-            if (!parent.Exists(name))
+            using var container = UnixDirectory.Open(Path.GetDirectoryName(parentPath)!);
+            if (container.DirectoryIdentity != expectedContainer)
             {
-                return;
+                throw new IOException(
+                    "Completed release container was replaced; refusing cleanup."
+                );
             }
 
-            Verify(parent, name, original);
-            parent.Rename(name, quarantine);
-            parent.Sync();
+            container.RemoveEmpty(Path.GetFileName(parentPath), parent, keepNonempty: true);
+            container.Sync();
+        }
+    }
+
+    private static void DeleteOriginal(UnixDirectory parent, CompletedOriginal original)
+    {
+        var name = Path.GetFileName(original.Path);
+        var quarantine = $".proxyarr-original-{Guid.ParseExact(original.Token, "N"):N}";
+        if (parent.Exists(quarantine))
+        {
+            DeleteQuarantined(parent, quarantine, original);
+            return;
         }
 
-        Verify(parent, quarantine, original);
+        var holding = quarantine + ".holding";
+        if (!parent.Exists(holding) && !parent.Exists(name))
+        {
+            return;
+        }
+
+        using var container = parent.OpenOrCreatePrivateChild(holding);
+        if (!container.Exists(QuarantinedPayload) && parent.Exists(name))
+        {
+            Verify(parent, name, original);
+            parent.MoveIntoEmptyDirectory(name, container, QuarantinedPayload);
+        }
+
+        if (container.Exists(QuarantinedPayload))
+        {
+            DeleteQuarantined(container, QuarantinedPayload, original);
+        }
+
+        parent.RemoveEmpty(holding, container);
+        parent.Sync();
+    }
+
+    private static void DeleteQuarantined(
+        UnixDirectory parent,
+        string name,
+        CompletedOriginal original
+    )
+    {
+        Verify(parent, name, original);
         if (original.Root.Directory)
         {
-            using var directory = OpenDirectory(parent, quarantine, original.Root);
+            using var directory = OpenDirectory(parent, name, original.Root);
             Purge(directory, "", original.Entries);
-            parent.RemoveEmpty(quarantine, directory);
+            parent.RemoveEmpty(name, directory);
         }
         else
         {
-            parent.Unlink(quarantine);
+            parent.Unlink(name);
         }
 
         parent.Sync();

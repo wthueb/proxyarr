@@ -264,7 +264,7 @@ public sealed class SabnzbdStagedLifecycle(
 
     private readonly record struct DeleteTarget(
         string? Mode,
-        string? CompletedStorage = null,
+        SabnzbdJobStatus? Completed = null,
         bool Deferred = false
     );
 
@@ -298,7 +298,7 @@ public sealed class SabnzbdStagedLifecycle(
         return history switch
         {
             { Status: "Completed", Storage: var storage }
-                when !string.IsNullOrWhiteSpace(storage) => new DeleteTarget("history", storage),
+                when !string.IsNullOrWhiteSpace(storage) => new DeleteTarget("history", history),
             { Status: "Failed" } => new DeleteTarget("history"),
             null when queued is null => default,
             _ => new DeleteTarget(null, Deferred: true),
@@ -321,9 +321,16 @@ public sealed class SabnzbdStagedLifecycle(
 
         if (job.UpstreamDeleteState != UpstreamDeleteState.Confirmed)
         {
-            if (target.CompletedStorage is { } storage)
+            if (target.Completed is { Storage: { } storage } completed)
             {
-                await staging.RememberOriginalAsync(instance, job, storage, ct);
+                await staging.RememberOriginalAsync(
+                    instance,
+                    job,
+                    storage,
+                    completed.Title,
+                    completed.Category,
+                    ct
+                );
             }
 
             if (target.Mode is { } mode)
@@ -335,7 +342,7 @@ public sealed class SabnzbdStagedLifecycle(
                     incoming,
                     job,
                     mode,
-                    target.CompletedStorage is not null,
+                    target.Completed is not null,
                     ct
                 );
                 if (result is not true)

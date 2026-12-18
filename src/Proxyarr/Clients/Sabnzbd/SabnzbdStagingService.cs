@@ -187,6 +187,7 @@ public sealed class SabnzbdStagingService(
         string nzoId,
         string source,
         string title,
+        string? category,
         StagingListingLease lease,
         CancellationToken ct
     )
@@ -208,7 +209,7 @@ public sealed class SabnzbdStagingService(
             throw new IOException("Job is pending upstream deletion.");
         }
 
-        await RememberOriginalAsync(instance, job, source, ct);
+        await RememberOriginalAsync(instance, job, source, title, category, ct);
         var view = await store.FindViewAsync(job, claim, ct);
         if (view?.State == StagingViewState.Ready)
         {
@@ -285,6 +286,8 @@ public sealed class SabnzbdStagingService(
         ClientInstanceConfig instance,
         Job job,
         string storage,
+        string? title,
+        string? category,
         CancellationToken ct
     )
     {
@@ -301,7 +304,13 @@ public sealed class SabnzbdStagingService(
         await _originalWork.WaitAsync(ct);
         try
         {
-            var original = StagingOriginals.Capture(instance.Staging!, job.Generation, storage);
+            var original = StagingOriginals.Capture(
+                instance.Staging!,
+                job.Generation,
+                storage,
+                title,
+                category
+            );
             if (original is null)
             {
                 return;

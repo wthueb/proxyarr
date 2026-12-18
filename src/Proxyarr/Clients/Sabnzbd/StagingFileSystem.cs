@@ -47,6 +47,7 @@ public interface IStagingFileSystem
 public sealed class StagingFileSystem : IStagingFileSystem
 {
     private const string ReceiptName = ".proxyarr-view.json";
+    private const string CompleteName = ".proxyarr-complete";
     private const int MaxEntries = 100_000;
 
     public IDisposable OwnRoot(string root, string owner)
@@ -152,19 +153,22 @@ public sealed class StagingFileSystem : IStagingFileSystem
                 StagingPaths.Contains(mapping.From, storage)
             ) ?? throw new IOException("Completed storage is outside configured source_paths.");
         var local = mapping.To + storage[mapping.From.Length..];
-        var comparison = OperatingSystem.IsMacOS()
-            ? StringComparison.OrdinalIgnoreCase
-            : StringComparison.Ordinal;
-        if (
-            config.SourcePaths.Any(path =>
-                path.To.Equals(local, comparison) || path.To.StartsWith(local + "/", comparison)
-            )
-        )
+        if (IsSourceRootOrAncestor(config, local))
         {
             throw new IOException("Refusing to operate on a configured download/category root.");
         }
 
         return local;
+    }
+
+    internal static bool IsSourceRootOrAncestor(SabnzbdStagingConfig config, string local)
+    {
+        var comparison = OperatingSystem.IsMacOS()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+        return config.SourcePaths.Any(path =>
+            path.To.Equals(local, comparison) || path.To.StartsWith(local + "/", comparison)
+        );
     }
 
     public string Manifest(StagingPayload payload) =>
@@ -183,29 +187,12 @@ public sealed class StagingFileSystem : IStagingFileSystem
         using var staging = UnixDirectory.Open(root);
         using var parent = staging.RelativeParent(view.RelativePath, create: true);
         var final = Path.GetFileName(view.RelativePath);
-        var temp = final + ".preparing";
-        if (parent.Exists(final))
+        if (Recover(root, view, owner))
         {
-            if (!Recover(root, view, owner))
-            {
-                throw new IOException("Published staging directory has no verifiable receipt.");
-            }
-
             return;
         }
 
-        if (parent.Exists(temp))
-        {
-            using var interrupted = parent.Child(temp);
-            if (interrupted.Names().Count != 0)
-            {
-                VerifyReceipt(interrupted, view, owner);
-            }
-
-            parent.RemoveTree(temp, expected: interrupted, keepLast: ReceiptName);
-        }
-
-        using var prepared = parent.Child(temp, create: true);
+        using var prepared = parent.CreateChild(final);
         var receipt = new StagingReceipt(owner, view.Id, view.Manifest, view.StorageSuffix);
         prepared.WriteNew(ReceiptName, JsonSerializer.Serialize(receipt));
         try
@@ -248,39 +235,31 @@ public sealed class StagingFileSystem : IStagingFileSystem
             }
 
             wrapper.Sync();
-            prepared.WriteNew(".proxyarr-complete", view.Manifest);
-            prepared.Sync();
             ct.ThrowIfCancellationRequested();
-            using (var candidate = parent.Child(temp))
+            using var candidate = parent.Child(final);
+            if (!prepared.SameDirectory(candidate))
             {
-                if (!prepared.SameDirectory(candidate))
-                {
-                    throw new IOException("Staging directory substituted before publication.");
-                }
+                throw new IOException("Staging directory substituted before publication.");
             }
-
-            parent.Rename(temp, final);
-            using (var published = parent.Child(final))
-            {
-                if (!prepared.SameDirectory(published))
-                {
-                    throw new IOException("Staging directory substituted during publication.");
-                }
-            }
-
-            parent.Sync();
         }
         catch
         {
-            if (parent.Exists(temp))
+            if (parent.Exists(final))
             {
-                using var candidate = parent.Child(temp);
+                using var candidate = parent.Child(final);
                 VerifyReceipt(candidate, view, owner);
-                parent.RemoveTree(temp, expected: prepared, keepLast: ReceiptName);
+                parent.RemoveTree(final, expected: prepared, keepLast: ReceiptName);
+                parent.Sync();
             }
 
             throw;
         }
+
+        const string pending = CompleteName + ".pending";
+        prepared.WriteNew(pending, view.Manifest);
+        prepared.Link(pending, prepared, CompleteName, prepared.FileIdentity(pending));
+        prepared.Unlink(pending);
+        prepared.Sync();
     }
 
     public bool Recover(string root, StagingView view, string owner)
@@ -294,14 +273,18 @@ public sealed class StagingFileSystem : IStagingFileSystem
         }
 
         using var directory = parent.Child(name);
-        VerifyReceipt(directory, view, owner);
-        if (directory.ReadOptional(".proxyarr-complete") != view.Manifest)
+        if (directory.Names().Count == 0)
         {
-            throw new IOException(
-                "Published staging receipt is incomplete; operator intervention required."
-            );
+            return false;
         }
 
+        VerifyReceipt(directory, view, owner);
+        if (directory.ReadOptional(CompleteName) != view.Manifest)
+        {
+            return false;
+        }
+
+        directory.Sync();
         return true;
     }
 
@@ -537,6 +520,22 @@ internal sealed class UnixDirectory : IDisposable
 
         return new UnixDirectory(Native.openat(Fd, name, DirectoryFlag | NoFollow | CloseExec, 0));
     }
+
+    public UnixDirectory CreateChild(string name) => CreateChild(name, 0x1ed);
+
+    private UnixDirectory CreateChild(string name, int mode)
+    {
+        if (Native.mkdirat(Fd, name, mode) != 0)
+        {
+            throw Error("Cannot exclusively create directory");
+        }
+
+        Sync();
+        return Child(name);
+    }
+
+    public UnixDirectory OpenOrCreatePrivateChild(string name) =>
+        Exists(name) ? Child(name) : CreateChild(name, 0x1c0);
 
     public IReadOnlyList<string> Names()
     {
@@ -797,15 +796,20 @@ internal sealed class UnixDirectory : IDisposable
             ? Native.openat_arm64(Fd, name, flags, 0, 0, 0, 0, 0, 0x1a4)
             : Native.openat(Fd, name, flags, 0x1a4);
 
-    public void Rename(string oldName, string newName)
+    public void MoveIntoEmptyDirectory(string name, UnixDirectory destination, string target)
     {
-        var result = Mac
-            ? Native.renameatx_np(Fd, oldName, Fd, newName, 4)
-            : Native.renameat2(Fd, oldName, Fd, newName, 1);
-        if (result != 0)
+        if (destination.Names().Count != 0)
         {
-            throw Error("Cannot atomically publish staging view");
+            throw new IOException("Quarantine directory is not empty; refusing to move original.");
         }
+
+        if (Native.renameat(Fd, name, destination.Fd, target) != 0)
+        {
+            throw Error("Cannot quarantine completed storage");
+        }
+
+        destination.Sync();
+        Sync();
     }
 
     public void Unlink(string name)
@@ -818,7 +822,7 @@ internal sealed class UnixDirectory : IDisposable
 
     public bool SameDirectory(UnixDirectory other) => DirectoryIdentity == other.DirectoryIdentity;
 
-    public void RemoveEmpty(string name, UnixDirectory expected)
+    public void RemoveEmpty(string name, UnixDirectory expected, bool keepNonempty = false)
     {
         using var directory = Child(name);
         if (!directory.SameDirectory(expected))
@@ -826,7 +830,7 @@ internal sealed class UnixDirectory : IDisposable
             throw new IOException("Directory substituted before removal.");
         }
 
-        UnlinkDirectory(name);
+        UnlinkDirectory(name, keepNonempty);
     }
 
     public void RemoveTree(
@@ -871,12 +875,15 @@ internal sealed class UnixDirectory : IDisposable
         RemoveEmpty(name, directory);
     }
 
-    private void UnlinkDirectory(string name)
+    private void UnlinkDirectory(string name, bool keepNonempty)
     {
-        if (
-            Native.unlinkat(Fd, name, Mac ? 0x80 : 0x200) != 0
-            && Marshal.GetLastPInvokeError() != Missing
-        )
+        if (Native.unlinkat(Fd, name, Mac ? 0x80 : 0x200) == 0)
+        {
+            return;
+        }
+
+        var error = Marshal.GetLastPInvokeError();
+        if (error != Missing && !(keepNonempty && (error == 17 || error == (Mac ? 66 : 39))))
         {
             throw Error("Cannot remove owned staging directory");
         }
@@ -935,22 +942,7 @@ internal sealed class UnixDirectory : IDisposable
         internal static extern int unlinkat(int fd, string path, int flags);
 
         [DllImport("libc", SetLastError = true)]
-        internal static extern int renameat2(
-            int oldfd,
-            string oldpath,
-            int newfd,
-            string newpath,
-            int flags
-        );
-
-        [DllImport("libc", SetLastError = true)]
-        internal static extern int renameatx_np(
-            int oldfd,
-            string oldpath,
-            int newfd,
-            string newpath,
-            int flags
-        );
+        internal static extern int renameat(int oldfd, string oldpath, int newfd, string newpath);
 
         [DllImport("libc", SetLastError = true)]
         internal static extern int fstat(int fd, IntPtr buffer);

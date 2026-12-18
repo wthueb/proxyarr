@@ -270,7 +270,8 @@ original even if Arr sends `del_files=0`; it does not remove files already impor
 
 - Staging requires Linux or macOS. Mount one writable parent containing both the SABnzbd
   completed directories and `local_root` into Proxyarr so they share a filesystem and mount. `source_paths.from` is the completed path
-  SABnzbd reports; `to` is the same directory as Proxyarr sees it.
+  SABnzbd reports; `to` is the same directory as Proxyarr sees it. NFS mounts must support
+  hardlinks, directory `fsync`, advisory locks, and ordinary renames within the mount.
 - Run Proxyarr, SABnzbd, and Arr under the same numeric UID. Set `shared_uid` to check Proxyarr's
   runtime UID at startup. Mount the staging root where Arr sees `reported_root`, or map it in Arr.
 - Keep the SQLite database and its parent writable and persistent. Use dedicated release directories
