@@ -1,5 +1,21 @@
 # Changelog
 
+## [2.0.0](https://github.com/wthueb/proxyarr/compare/v1.0.2...v2.0.0) (2026-12-18)
+
+
+### ⚠ BREAKING CHANGES
+
+* sabnzbd hardlink staging
+
+### Features
+
+* sabnzbd hardlink staging ([d998510](https://github.com/wthueb/proxyarr/commit/d99851008a8ccbe7e1f9acea71cd6411a9a3e609))
+
+
+### Bug Fixes
+
+* remove sabnzbd parent directory for single file imports ([9017104](https://github.com/wthueb/proxyarr/commit/9017104d2c425c1588dd9997df7a58c7aa7175e2))
+
 ## [1.0.2](https://github.com/wthueb/proxyarr/compare/v1.0.1...v1.0.2) (2026-11-23)
 
 
