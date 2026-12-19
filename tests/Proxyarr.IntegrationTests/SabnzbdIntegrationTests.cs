@@ -7,7 +7,7 @@ using Proxyarr.TestSupport;
 namespace Proxyarr.IntegrationTests;
 
 /// <summary>
-/// Exercises every proxied SABnzbd API mode against a real SABnzbd 5.1.3 container, mirroring
+/// Exercises every proxied SABnzbd API mode against a real SABnzbd container, mirroring
 /// the call patterns of Radarr's download client.
 /// </summary>
 public sealed class SabnzbdIntegrationTests : IClassFixture<SabnzbdContainerFixture>, IDisposable
@@ -73,7 +73,10 @@ public sealed class SabnzbdIntegrationTests : IClassFixture<SabnzbdContainerFixt
     {
         using var version = await GetJsonAsync("mode=version");
 
-        Assert.Equal("5.1.3", version.RootElement.GetProperty("version").GetString());
+        Assert.Equal(
+            SabnzbdContainerFixture.Version,
+            version.RootElement.GetProperty("version").GetString()
+        );
     }
 
     [Fact]

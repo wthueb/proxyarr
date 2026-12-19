@@ -102,6 +102,7 @@ public sealed class SabnzbdStagingCompatibilityTests
     [Theory]
     [InlineData("5.0.4")]
     [InlineData("5.1.3")]
+    [InlineData(SabnzbdContainerFixture.Version)]
     public async Task Real_SABnzbd_root_discovery_and_paused_queue_are_safe_in_staged_mode(
         string version
     )

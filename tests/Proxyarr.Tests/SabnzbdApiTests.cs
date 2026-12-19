@@ -57,7 +57,7 @@ public sealed class SabnzbdApiTests : IDisposable
     }
 
     [Theory]
-    [InlineData("version", "version", "\"5.1.3\"")]
+    [InlineData("version", "version", "\"5.2.0\"")]
     [InlineData("get_config", "config", "{\"misc\":{}}")]
     [InlineData("fullstatus", "status", "{}")]
     [InlineData("queue", "queue", "{\"slots\":[]}")]

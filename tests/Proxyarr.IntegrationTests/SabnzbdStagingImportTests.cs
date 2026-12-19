@@ -154,7 +154,7 @@ public sealed class SabnzbdStagingImportTests(StagingImportImageFixture image)
         sab.Given(Request.Create().WithPath("/api"))
             .AtPriority(20)
             .RespondWith(Response.Create().WithStatusCode(200).WithBody("{\"status\":true}"));
-        Stub(sab, "version", "{\"version\":\"5.1.3\"}");
+        Stub(sab, "version", $$"""{"version":"{{SabnzbdContainerFixture.Version}}"}""");
         Stub(sab, "queue", "{\"queue\":{\"paused\":false,\"slots\":[]}}");
         Stub(sab, "addfile", "{\"status\":true,\"nzo_ids\":[\"fixture-job\"]}");
         Stub(

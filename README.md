@@ -15,7 +15,7 @@ use. Other versions may work, but they are not tested against by me.
 | Radarr      | 7.0.3.10918  | qBittorrent and SABnzbd    |
 | Sonarr      | 4.0.20.3014  | qBittorrent and SABnzbd    |
 | qBittorrent | 5.2.4        | Web API v2 (2.15.1)        |
-| SABnzbd     | 5.1.3        | `/api` with `mode=` params |
+| SABnzbd     | 5.2.0        | `/api` with `mode=` params |
 
 qBittorrent username/password and API-key authentication are supported in both pass-through and
 cross-instance deduplication modes.
@@ -322,7 +322,7 @@ docker build -t proxyarr .
 docker run -v ./config/config.yml:/config/config.yml:ro -p 8484:8484 proxyarr
 ```
 
-`compose.yaml` starts the proxy alongside real qBittorrent 5.2.4 and SABnzbd 5.1.3 containers as
+`compose.yaml` starts the proxy alongside real qBittorrent 5.2.4 and SABnzbd 5.2.0 containers as
 a development harness: `docker compose up --build`.
 
 ## Testing
@@ -336,7 +336,7 @@ Tests require the .NET 11 SDK and use Microsoft.Testing.Platform; run everything
   (paths, queries, cookies, multipart bodies, error propagation), the endpoint allow-lists,
   config validation, and log output/redaction.
 - **`tests/Proxyarr.IntegrationTests`** — full integration tests. Testcontainers starts
-  the real `linuxserver/qbittorrent:5.2.4` / `linuxserver/sabnzbd:5.1.3` images and drives every
+  the real `linuxserver/qbittorrent:5.2.4` / `linuxserver/sabnzbd:5.2.0` images and drives every
   proxied endpoint through the proxy the way Radarr does (login, upload a torrent, add an NZB,
   query, remove, ...). Skipped automatically when Docker isn't available, or explicitly with
   `PROXYARR_SKIP_INTEGRATION=1`.
@@ -344,9 +344,9 @@ Tests require the .NET 11 SDK and use Microsoft.Testing.Platform; run everything
 Staging coverage also includes real filesystem hardlinks, schema upgrades, publication/restart
 recovery and fail-closed responses. Docker tests drive normal imports through two Sonarr
 4.0.20.3014 containers in both orders across a Proxyarr restart, plus a Radarr 6.4.4.10685 smoke
-case, with generated media and a controlled SABnzbd history fixture. Separate SABnzbd 5.0.4/5.1.3
-tests cover root/config/fullstatus, paused queues and final deletion of a seeded completed job,
-not live NNTP download/unpack compatibility.
+case, with generated media and a controlled SABnzbd history fixture. Separate tests cover
+root/config/fullstatus and paused queues on SABnzbd 5.0.4, 5.1.3, and 5.2.0, plus final deletion
+of a seeded completed job on 5.2.0. They do not cover live NNTP downloads or unpacking.
 No public indexer, Usenet account or production file is required.
 
 `docker build --target test .` runs the unit suite (including real-filesystem staging tests)

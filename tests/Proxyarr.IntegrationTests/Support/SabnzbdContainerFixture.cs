@@ -4,10 +4,11 @@ using DotNet.Testcontainers.Containers;
 
 namespace Proxyarr.IntegrationTests.Support;
 
-/// <summary>Runs a real SABnzbd 5.1.3 in Docker, shared by all tests in a class.</summary>
+/// <summary>Runs a real SABnzbd container in Docker, shared by all tests in a class.</summary>
 public sealed class SabnzbdContainerFixture : IAsyncLifetime
 {
-    public const string Image = "linuxserver/sabnzbd:5.1.3";
+    public const string Version = "5.2.0";
+    public const string Image = "linuxserver/sabnzbd:" + Version;
 
     public const string ApiKey = "proxyarrintegrationapikey0001";
 
