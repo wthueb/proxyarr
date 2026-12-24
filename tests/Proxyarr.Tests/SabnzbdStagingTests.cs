@@ -181,6 +181,168 @@ public sealed class SabnzbdStagingTests : IDisposable
         Assert.Equal("video", await File.ReadAllTextAsync(libraryFile, Ct));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Corrected_history_name_identifies_the_recorded_release_directory(
+        bool listAgain
+    )
+    {
+        Directory.Delete(Path.Combine(Release, "Subs"), recursive: true);
+        _storage += "/Release α.mkv";
+        _title = "release α";
+        History();
+        await Add("one");
+        var staged = await Storage("one");
+        _title = "Release α";
+        History();
+        if (listAgain)
+        {
+            Assert.Equal(staged, await Storage("one"));
+        }
+
+        await Delete("one");
+        Assert.False(Directory.Exists(Release));
+        Assert.True(Directory.Exists(Source));
+    }
+
+    [Fact]
+    public async Task Corrected_history_name_does_not_replace_the_recorded_payload_identity()
+    {
+        Directory.Delete(Path.Combine(Release, "Subs"), recursive: true);
+        var sourceFile = Path.Combine(Release, "Release α.mkv");
+        _storage += "/Release α.mkv";
+        History();
+        await Add("one");
+        var staged = await Storage("one");
+        File.Delete(sourceFile);
+        await File.WriteAllTextAsync(sourceFile, "replacement", Ct);
+        _title = "Release α";
+        History();
+        Assert.Equal(staged, await Storage("one"));
+
+        using var response = await _http.GetAsync(
+            "/sabnzbd/one/api?mode=history&name=delete&value=nzo-1&del_files=1&apikey=test-key",
+            Ct
+        );
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
+        Assert.Equal("replacement", await File.ReadAllTextAsync(sourceFile, Ct));
+    }
+
+    [Theory]
+    [InlineData("delete")]
+    [InlineData("restart")]
+    [InlineData("background")]
+    public async Task A_temporarily_nonempty_release_directory_is_pruned_after_delete_is_acknowledged(
+        string retry
+    )
+    {
+        Directory.Delete(Path.Combine(Release, "Subs"), recursive: true);
+        _storage += "/Release α.mkv";
+        _title = "Release α";
+        History();
+        await Add("one");
+        await Storage("one");
+        var extra = Path.Combine(Release, ".temporary");
+        await File.WriteAllTextAsync(extra, "keep", Ct);
+        await Delete("one");
+        Assert.Equal("keep", await File.ReadAllTextAsync(extra, Ct));
+        Assert.False(File.Exists(Path.Combine(Release, "Release α.mkv")));
+        await using (var db = await Db())
+        {
+            var job = await db.Jobs.SingleAsync(Ct);
+            Assert.True(job.DeleteAcknowledged);
+            Assert.NotEqual("[]", job.CompletedOriginals);
+        }
+
+        File.Delete(extra);
+        switch (retry)
+        {
+            case "delete":
+                await Delete("one");
+                break;
+            case "restart":
+                Restart();
+                break;
+            case "background":
+                Stub("queue", "unavailable", status: 502);
+                using (var timeout = CancellationTokenSource.CreateLinkedTokenSource(Ct))
+                {
+                    timeout.CancelAfter(TimeSpan.FromSeconds(15));
+                    while (Directory.Exists(Release))
+                    {
+                        await Task.Delay(50, timeout.Token);
+                    }
+                }
+                break;
+        }
+
+        Assert.False(Directory.Exists(Release));
+        Assert.True(Directory.Exists(Source));
+        Assert.Equal(1, DeleteRequests);
+    }
+
+    [Fact]
+    public async Task A_pending_parent_prune_does_not_remove_a_replacement_directory()
+    {
+        _storage += "/Release α.mkv";
+        _title = "Release α";
+        History();
+        await Add("one");
+        await Storage("one");
+        await Delete("one");
+        Directory.Move(Release, Path.Combine(Source, "previous-release"));
+        Directory.CreateDirectory(Release);
+
+        await Delete("one");
+        Assert.Empty(Directory.GetFileSystemEntries(Release));
+        await using var db = await Db();
+        Assert.Equal("[]", (await db.Jobs.SingleAsync(Ct)).CompletedOriginals);
+    }
+
+    [Fact]
+    public async Task An_expired_parent_prune_is_discarded_without_removing_the_directory()
+    {
+        _storage += "/Release α.mkv";
+        _title = "Release α";
+        History();
+        await Add("one");
+        await Storage("one");
+        await Delete("one");
+        await using (var db = await Db())
+        {
+            var job = await db.Jobs.SingleAsync(Ct);
+            var originals = JsonNode.Parse(job.CompletedOriginals!)!.AsArray();
+            Assert.Single(originals)!["PruneUntil"] = DateTimeOffset.UtcNow.AddMinutes(-1);
+            job.CompletedOriginals = originals.ToJsonString();
+            await db.SaveChangesAsync(Ct);
+        }
+
+        Directory.Delete(Path.Combine(Release, "Subs"), recursive: true);
+        await Delete("one");
+        Assert.Empty(Directory.GetFileSystemEntries(Release));
+        await using var read = await Db();
+        Assert.Equal("[]", (await read.Jobs.SingleAsync(Ct)).CompletedOriginals);
+    }
+
+    [Fact]
+    public async Task A_pending_parent_prune_does_not_block_a_regrab()
+    {
+        _storage += "/Release α.mkv";
+        _title = "Release α";
+        History();
+        await Add("one");
+        await Storage("one");
+        await Delete("one");
+        await Add("two");
+        Assert.Equal(2, Requests("addfile"));
+        Assert.Equal(1, DeleteRequests);
+        await using var db = await Db();
+        var job = await db.Jobs.SingleAsync(Ct);
+        Assert.Null(job.CompletedOriginals);
+        Assert.False(job.DeleteAcknowledged);
+    }
+
     [Fact]
     public async Task Final_delete_can_identify_an_empty_release_folder_without_a_prior_listing()
     {

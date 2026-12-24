@@ -20,6 +20,7 @@ public sealed class SabnzbdStagingService(
     private readonly Dictionary<string, string> _owners = new(StringComparer.Ordinal);
     private readonly SemaphoreSlim _work = new(2);
     private readonly SemaphoreSlim _originalWork = new(1);
+    private static readonly TimeSpan ReleaseDirectoryRetryWindow = TimeSpan.FromMinutes(5);
 
     public async Task InitializeAsync(CancellationToken ct = default)
     {
@@ -154,6 +155,8 @@ public sealed class SabnzbdStagingService(
                 LogPendingCleanup(job.Id, ex);
             }
         }
+
+        await RetryReleaseDirectoriesAsync(ct);
     }
 
     private static string UpstreamIdentity(IGrouping<string, ClientInstanceConfig> upstream)
@@ -292,12 +295,27 @@ public sealed class SabnzbdStagingService(
     )
     {
         var originals = SabnzbdStagingStore.Originals(job);
-        if (
-            originals.Any(original =>
-                original.Generation == job.Generation && original.Storage == storage
-            )
-        )
+        var index = originals.FindIndex(original =>
+            original.Generation == job.Generation && original.Storage == storage
+        );
+        if (index >= 0)
         {
+            var existing = originals[index];
+            if (
+                existing.ReleaseContainerIdentity is null
+                && StagingOriginals.RecognizeReleaseDirectory(
+                    instance.Staging!,
+                    existing,
+                    title,
+                    category
+                )
+                    is { } identity
+            )
+            {
+                originals[index] = existing with { ReleaseContainerIdentity = identity };
+                await store.SaveOriginalsAsync(job, originals, ct);
+            }
+
             return;
         }
 
@@ -352,15 +370,117 @@ public sealed class SabnzbdStagingService(
     )
     {
         var originals = SabnzbdStagingStore.Originals(job);
-        while (originals.Count != 0)
+        while (originals.FindIndex(original => original.PruneUntil is null) is >= 0 and var index)
         {
             ct.ThrowIfCancellationRequested();
-            StagingOriginals.Delete(instance.Staging!, originals[0]);
-            originals.RemoveAt(0);
+            var original = originals[index];
+            StagingOriginals.DeletePayload(instance.Staging!, original);
+            if (original.ReleaseContainerIdentity is null)
+            {
+                originals.RemoveAt(index);
+            }
+            else
+            {
+                originals[index] = original with
+                {
+                    PruneUntil = DateTimeOffset.UtcNow + ReleaseDirectoryRetryWindow,
+                };
+            }
+
             await store.SaveOriginalsAsync(job, originals, CancellationToken.None);
         }
 
         await store.AcknowledgeDeleteAsync(job.Id, CancellationToken.None);
+        await PruneReleaseDirectoriesAsync(instance, job, ct, initialAttempt: true);
+    }
+
+    internal async Task PruneReleaseDirectoriesAsync(
+        ClientInstanceConfig instance,
+        Job job,
+        CancellationToken ct,
+        bool initialAttempt = false
+    )
+    {
+        var originals = SabnzbdStagingStore.Originals(job);
+        var changed = false;
+        for (var i = originals.Count - 1; i >= 0; i--)
+        {
+            ct.ThrowIfCancellationRequested();
+            var original = originals[i];
+            if (original.PruneUntil is not { } until)
+            {
+                continue;
+            }
+
+            if (until <= DateTimeOffset.UtcNow)
+            {
+                logger.LogDebug("SABnzbd release directory cleanup expired", ("JobId", job.Id));
+            }
+            else
+            {
+                try
+                {
+                    if (!StagingOriginals.TryPruneReleaseDirectory(instance.Staging!, original))
+                    {
+                        if (initialAttempt)
+                        {
+                            logger.LogInformation(
+                                "SABnzbd release directory not empty; cleanup will retry",
+                                ("JobId", job.Id)
+                            );
+                        }
+
+                        continue;
+                    }
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    logger.LogDebug(
+                        "SABnzbd release directory cleanup deferred",
+                        ("JobId", job.Id),
+                        ("Reason", ex.Message)
+                    );
+                    continue;
+                }
+            }
+
+            originals.RemoveAt(i);
+            changed = true;
+        }
+
+        if (changed)
+        {
+            await store.SaveOriginalsAsync(job, originals, CancellationToken.None);
+        }
+    }
+
+    internal async Task RetryReleaseDirectoriesAsync(CancellationToken ct)
+    {
+        var instances = config
+            .ResolvedClients.Where(instance => instance.Type == "sabnzbd")
+            .ToLookup(DedupeGroups.GroupKey);
+        var groups = instances.Select(group => group.Key).ToArray();
+        if (groups.Length == 0)
+        {
+            return;
+        }
+
+        foreach (var observed in await store.AcknowledgedDeletesWithOriginalsAsync(groups, ct))
+        {
+            using var jobLock = await locks.AcquireAsync(JobLock(observed), ct);
+            var job = await claims.GetByContentKeyAsync(observed.GroupKey, observed.ContentKey, ct);
+            if (job is { DeleteAcknowledged: true } && job.Generation == observed.Generation)
+            {
+                try
+                {
+                    await PruneReleaseDirectoriesAsync(instances[job.GroupKey].First(), job, ct);
+                }
+                catch (JsonException ex)
+                {
+                    LogPendingCleanup(job.Id, ex);
+                }
+            }
+        }
     }
 
     private static bool Overlaps(string first, string second, StringComparison comparison) =>

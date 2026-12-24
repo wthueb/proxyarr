@@ -240,9 +240,12 @@ public sealed class SabnzbdStagedLifecycle(
             await store.ReleaseAsync(job.Id, instance.Name, parameters, ct);
             await staging.CleanupJobAsync(instance, job.Id, ct);
             job = (await claims.GetByNzoIdAsync(group, id, ct))!;
-            if (
+            if (job.DeleteAcknowledged)
+            {
+                await staging.PruneReleaseDirectoriesAsync(instance, job, ct);
+            }
+            else if (
                 job.DeleteParameters is not null
-                && !job.DeleteAcknowledged
                 && !await FinishDeleteAsync(api, context.Request, instance, job, target, ct)
             )
             {

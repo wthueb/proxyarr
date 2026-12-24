@@ -822,7 +822,7 @@ internal sealed class UnixDirectory : IDisposable
 
     public bool SameDirectory(UnixDirectory other) => DirectoryIdentity == other.DirectoryIdentity;
 
-    public void RemoveEmpty(string name, UnixDirectory expected, bool keepNonempty = false)
+    public bool RemoveEmpty(string name, UnixDirectory expected, bool keepNonempty = false)
     {
         using var directory = Child(name);
         if (!directory.SameDirectory(expected))
@@ -830,7 +830,19 @@ internal sealed class UnixDirectory : IDisposable
             throw new IOException("Directory substituted before removal.");
         }
 
-        UnlinkDirectory(name, keepNonempty);
+        var result = Native.unlinkat(Fd, name, Mac ? 0x80 : 0x200);
+        var error = Marshal.GetLastPInvokeError();
+        if (result == 0 || error == Missing)
+        {
+            return true;
+        }
+
+        if (keepNonempty && (error == 17 || error == (Mac ? 66 : 39)))
+        {
+            return false;
+        }
+
+        throw Error("Cannot remove owned staging directory");
     }
 
     public void RemoveTree(
@@ -873,20 +885,6 @@ internal sealed class UnixDirectory : IDisposable
         }
 
         RemoveEmpty(name, directory);
-    }
-
-    private void UnlinkDirectory(string name, bool keepNonempty)
-    {
-        if (Native.unlinkat(Fd, name, Mac ? 0x80 : 0x200) == 0)
-        {
-            return;
-        }
-
-        var error = Marshal.GetLastPInvokeError();
-        if (error != Missing && !(keepNonempty && (error == 17 || error == (Mac ? 66 : 39))))
-        {
-            throw Error("Cannot remove owned staging directory");
-        }
     }
 
     public void Sync()

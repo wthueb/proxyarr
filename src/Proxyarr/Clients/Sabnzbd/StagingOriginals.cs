@@ -10,7 +10,8 @@ internal sealed record CompletedOriginal(
     string Token,
     OriginalEntry Root,
     Dictionary<string, OriginalEntry> Entries,
-    string? ReleaseContainerIdentity = null
+    string? ReleaseContainerIdentity = null,
+    DateTimeOffset? PruneUntil = null
 );
 
 internal sealed record OriginalEntry(bool Directory, string Identity);
@@ -55,28 +56,47 @@ internal static class StagingOriginals
             Guid.NewGuid().ToString("N"),
             root,
             entries,
-            ReleaseContainerIdentity(config, parentPath, parent, title, category)
+            IsReleaseDirectory(config, parentPath, title, category)
+                ? CaptureReleaseContainer(parentPath, parent)
+                : null
         );
     }
 
-    private static string? ReleaseContainerIdentity(
+    public static string? RecognizeReleaseDirectory(
         SabnzbdStagingConfig config,
-        string path,
-        UnixDirectory directory,
+        CompletedOriginal original,
         string? title,
         string? category
     )
     {
-        var name = Path.GetFileName(path);
+        var path = Path.GetDirectoryName(original.Path)!;
         if (
-            title != name
-            || string.Equals(name, category, StringComparison.OrdinalIgnoreCase)
-            || StagingFileSystem.IsSourceRootOrAncestor(config, path)
+            !IsReleaseDirectory(config, path, title, category)
+            || StagingFileSystem.MapStorage(config, original.Storage) != original.Path
         )
         {
             return null;
         }
 
+        using var directory = UnixDirectory.OpenOptional(path);
+        return directory is not null && directory.DirectoryIdentity == original.ParentIdentity
+            ? CaptureReleaseContainer(path, directory)
+            : null;
+    }
+
+    private static bool IsReleaseDirectory(
+        SabnzbdStagingConfig config,
+        string path,
+        string? title,
+        string? category
+    ) =>
+        title == Path.GetFileName(path)
+        && !string.Equals(title, category, StringComparison.OrdinalIgnoreCase)
+        && !StagingFileSystem.IsSourceRootOrAncestor(config, path);
+
+    private static string CaptureReleaseContainer(string path, UnixDirectory directory)
+    {
+        var name = Path.GetFileName(path);
         using var container = UnixDirectory.Open(Path.GetDirectoryName(path)!);
         using var candidate = container.Child(name);
         if (!directory.SameDirectory(candidate))
@@ -88,7 +108,7 @@ internal static class StagingOriginals
         return container.DirectoryIdentity;
     }
 
-    public static void Delete(SabnzbdStagingConfig config, CompletedOriginal original)
+    public static void DeletePayload(SabnzbdStagingConfig config, CompletedOriginal original)
     {
         if (StagingFileSystem.MapStorage(config, original.Storage) != original.Path)
         {
@@ -112,23 +132,46 @@ internal static class StagingOriginals
         }
 
         DeleteOriginal(parent, original);
+    }
 
+    public static bool TryPruneReleaseDirectory(
+        SabnzbdStagingConfig config,
+        CompletedOriginal original
+    )
+    {
+        var path = Path.GetDirectoryName(original.Path)!;
         if (
-            original.ReleaseContainerIdentity is { } expectedContainer
-            && !StagingFileSystem.IsSourceRootOrAncestor(config, parentPath)
+            StagingFileSystem.IsSourceRootOrAncestor(config, path)
+            || StagingFileSystem.MapStorage(config, original.Storage) != original.Path
         )
         {
-            using var container = UnixDirectory.Open(Path.GetDirectoryName(parentPath)!);
-            if (container.DirectoryIdentity != expectedContainer)
-            {
-                throw new IOException(
-                    "Completed release container was replaced; refusing cleanup."
-                );
-            }
-
-            container.RemoveEmpty(Path.GetFileName(parentPath), parent, keepNonempty: true);
-            container.Sync();
+            return true;
         }
+
+        using var container = UnixDirectory.OpenOptional(Path.GetDirectoryName(path)!);
+        var name = Path.GetFileName(path);
+        if (
+            container is null
+            || container.DirectoryIdentity != original.ReleaseContainerIdentity
+            || !container.Exists(name)
+        )
+        {
+            return true;
+        }
+
+        using var parent = container.Child(name);
+        if (parent.DirectoryIdentity != original.ParentIdentity)
+        {
+            return true;
+        }
+
+        if (!container.RemoveEmpty(name, parent, keepNonempty: true))
+        {
+            return false;
+        }
+
+        container.Sync();
+        return true;
     }
 
     private static void DeleteOriginal(UnixDirectory parent, CompletedOriginal original)

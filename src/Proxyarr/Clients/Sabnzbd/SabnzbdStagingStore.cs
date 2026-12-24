@@ -105,6 +105,7 @@ public sealed class SabnzbdStagingStore(IDbContextFactory<ProxyarrDbContext> fac
             .ToListAsync(ct);
         return snapshots
             .SelectMany(snapshot => JsonSerializer.Deserialize<List<CompletedOriginal>>(snapshot)!)
+            .Where(original => original.PruneUntil is null)
             .Select(original => original.Path)
             .ToList();
     }
@@ -146,6 +147,23 @@ public sealed class SabnzbdStagingStore(IDbContextFactory<ProxyarrDbContext> fac
             .Jobs.AsNoTracking()
             .Where(job =>
                 job.UpstreamDeleteState == UpstreamDeleteState.Confirmed && !job.DeleteAcknowledged
+            )
+            .ToListAsync(ct);
+    }
+
+    public async Task<List<Job>> AcknowledgedDeletesWithOriginalsAsync(
+        string[] groups,
+        CancellationToken ct
+    )
+    {
+        await using var db = await factory.CreateDbContextAsync(ct);
+        return await db
+            .Jobs.AsNoTracking()
+            .Where(job =>
+                groups.Contains(job.GroupKey)
+                && job.DeleteAcknowledged
+                && job.CompletedOriginals != null
+                && job.CompletedOriginals != "[]"
             )
             .ToListAsync(ct);
     }

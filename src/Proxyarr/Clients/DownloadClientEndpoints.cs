@@ -75,6 +75,7 @@ public static class DownloadClientEndpoints
         services.AddSingleton<SabnzbdStagingStore>();
         services.AddSingleton<IStagingFileSystem, StagingFileSystem>();
         services.AddSingleton<SabnzbdStagingService>();
+        services.AddHostedService<SabnzbdReleaseDirectoryCleanup>();
         services.AddSingleton<SabnzbdStagedLifecycle>();
         services.AddSingleton<SabnzbdDedupe>();
 
