@@ -411,31 +411,51 @@ public sealed class SabnzbdStagingImportTests(StagingImportImageFixture image)
         var listing = (await proxyHttp.GetFromJsonAsync<JsonObject>(history, Ct))!;
         var originalPath = listing["history"]!["slots"]![0]!["storage"]!.GetValue<string>();
         Assert.StartsWith("/data/staging/", originalPath);
-        Assert.True(Path.Exists(root + originalPath["/data".Length..]));
+        var localOriginalPath = root + originalPath["/data".Length..];
+        Assert.True(Path.Exists(localOriginalPath));
 
         await EnableClientAsync(firstHttp);
         await RefreshAndWaitAsync(firstHttp);
-        var episodes = (await firstHttp.GetFromJsonAsync<JsonArray>("episode?seriesId=1", Ct))!;
-        Assert.True(
-            episodes.Single(episode => episode!["episodeNumber"]!.GetValue<int>() == 1)![
-                "hasFile"
-            ]!.GetValue<bool>()
+        await PollAsync(
+            async () => !Path.Exists(localOriginalPath) && await HasEpisodeFileAsync(firstHttp, 1),
+            $"Sonarr did not import the first episode and consume {originalPath}"
         );
-        Assert.False(
-            episodes.Single(episode => episode!["episodeNumber"]!.GetValue<int>() == 2)![
-                "hasFile"
-            ]!.GetValue<bool>()
-        );
-        Assert.False(Path.Exists(root + originalPath["/data".Length..]));
+        Assert.False(await HasEpisodeFileAsync(firstHttp, 2));
 
         await proxy.StopAsync(Ct);
         await proxy.StartAsync(Ct);
+        using var restartedProxyHttp = ProxyHttp(proxy);
+        listing = (await restartedProxyHttp.GetFromJsonAsync<JsonObject>(history, Ct))!;
+        var item = Assert.Single(listing["history"]!["slots"]!.AsArray())!;
+        var path = item["storage"]!.GetValue<string>();
+        Assert.StartsWith("/data/staging/", path);
+        Assert.NotEqual(originalPath, path);
+        Assert.Empty(Directory.GetFileSystemEntries(root + path["/data".Length..]));
+
+        var debugLog = root + "/one/logs/sonarr.debug.txt";
+        JsonArray records = [];
         await RefreshAndWaitAsync(firstHttp);
-        var queue = (await firstHttp.GetFromJsonAsync<JsonObject>("queue", Ct))!;
-        var records = queue["records"]!.AsArray();
-        Assert.Equal(2, records.Count);
+        await PollAsync(
+            async () =>
+            {
+                var log = await File.ReadAllTextAsync(debugLog, Ct);
+                if (!log.Contains($"Processing path: {path}", StringComparison.Ordinal))
+                {
+                    return false;
+                }
+
+                var queue = (await firstHttp.GetFromJsonAsync<JsonObject>("queue", Ct))!;
+                records = queue["records"]!.AsArray();
+                return records.Count == 2
+                    && records.All(record =>
+                        record!["outputPath"]!.GetValue<string>() == path
+                        && record["trackedDownloadStatus"]!.GetValue<string>() == "warning"
+                    );
+            },
+            $"Sonarr did not scan {path} and retain the incomplete pack in its queue"
+        );
         var downloadId = Assert.Single(
-            records.Select(item => item!["downloadId"]!.GetValue<string>()).Distinct()
+            records.Select(record => record!["downloadId"]!.GetValue<string>()).Distinct()
         );
         using var manual = await firstHttp.GetAsync(
             $"manualimport?downloadId={Uri.EscapeDataString(downloadId)}&filterExistingFiles=true",
@@ -448,15 +468,7 @@ public sealed class SabnzbdStagingImportTests(StagingImportImageFixture image)
         );
         Assert.Empty(JsonNode.Parse(body)!.AsArray());
 
-        using var restartedProxyHttp = ProxyHttp(proxy);
-        listing = (await restartedProxyHttp.GetFromJsonAsync<JsonObject>(history, Ct))!;
-        var item = Assert.Single(listing["history"]!["slots"]!.AsArray())!;
-        var path = item["storage"]!.GetValue<string>();
-        Assert.StartsWith("/data/staging/", path);
-        Assert.NotEqual(originalPath, path);
-        Assert.Empty(Directory.GetFileSystemEntries(root + path["/data".Length..]));
-        var importLog = await File.ReadAllTextAsync(root + "/one/logs/sonarr.debug.txt", Ct);
-        Assert.Contains($"Processing path: {path}", importLog);
+        var importLog = await File.ReadAllTextAsync(debugLog, Ct);
         Assert.DoesNotContain(
             $"Import failed, path does not exist or is not accessible by Sonarr: {path}",
             importLog
@@ -465,13 +477,19 @@ public sealed class SabnzbdStagingImportTests(StagingImportImageFixture image)
             $"Import failed, path does not exist or is not accessible by Sonarr: {originalPath}",
             importLog
         );
-        Assert.All(
-            records,
-            record => Assert.Equal("warning", record!["trackedDownloadStatus"]!.GetValue<string>())
-        );
-        Assert.False(Path.Exists(root + originalPath["/data".Length..]));
+        Assert.False(Path.Exists(localOriginalPath));
+        Assert.False(await HasEpisodeFileAsync(firstHttp, 2));
 
         await ImportAsync(secondHttp, movie: false);
+    }
+
+    private static async Task<bool> HasEpisodeFileAsync(HttpClient http, int episodeNumber)
+    {
+        var episodes = (await http.GetFromJsonAsync<JsonArray>("episode?seriesId=1", Ct))!;
+        var episode = episodes.Single(episode =>
+            episode!["episodeNumber"]!.GetValue<int>() == episodeNumber
+        )!;
+        return episode["hasFile"]!.GetValue<bool>();
     }
 
     private static IContainer Arr(
