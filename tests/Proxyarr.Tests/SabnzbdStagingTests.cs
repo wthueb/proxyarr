@@ -144,6 +144,131 @@ public sealed class SabnzbdStagingTests : IDisposable
     [InlineData(false, false)]
     [InlineData(false, true)]
     [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task Consumed_storage_reports_an_empty_directory_without_restaging_or_releasing_the_claim(
+        bool fileStorage,
+        bool restart
+    )
+    {
+        if (fileStorage)
+        {
+            _storage += "/Release α.mkv";
+        }
+
+        History();
+        await Add("one");
+        await Add("two");
+        var first = await Storage("one");
+        var second = await Storage("two");
+        var firstFile = fileStorage ? first : Path.Combine(first, "Release α.mkv");
+        var libraryFile = Path.Combine(_root, "imported.mkv");
+        File.Move(firstFile, libraryFile);
+        if (!fileStorage)
+        {
+            Directory.Delete(first, recursive: true);
+        }
+
+        if (restart)
+        {
+            Restart();
+        }
+
+        for (var poll = 0; poll < 2; poll++)
+        {
+            var history = await Json("one", "history");
+            var item = Assert.Single(history["history"]!["slots"]!.AsArray())!;
+            Assert.Equal("nzo-1", item["nzo_id"]!.GetValue<string>());
+            Assert.Equal("Completed", item["status"]!.GetValue<string>());
+            Assert.EndsWith(
+                "/main/shared/one/.proxyarr-unavailable",
+                item["storage"]!.GetValue<string>()
+            );
+            Assert.Null(item["path"]);
+        }
+
+        var unavailable = await Storage("one");
+        Assert.Empty(Directory.GetFileSystemEntries(unavailable));
+        Assert.False(Path.Exists(first));
+        Assert.Equal(second, await Storage("two"));
+        Assert.True(File.Exists(fileStorage ? second : Path.Combine(second, "Release α.mkv")));
+        var original = Path.Combine(Release, "Release α.mkv");
+        Assert.True(File.Exists(original));
+        Assert.Equal(0, DeleteRequests);
+        await Delete("one");
+        Assert.True(File.Exists(original));
+        await Delete("two");
+        Assert.False(File.Exists(original));
+        Assert.Equal("video", await File.ReadAllTextAsync(libraryFile, Ct));
+        Assert.Equal(1, DeleteRequests);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Consumed_storage_never_reports_a_nonempty_or_symlink_fallback(bool symlink)
+    {
+        await Add("one");
+        var staged = await Storage("one");
+        Directory.Delete(staged, recursive: true);
+        var unavailable = await Storage("one");
+        if (symlink)
+        {
+            Directory.Delete(unavailable);
+            Directory.CreateSymbolicLink(unavailable, Release);
+        }
+        else
+        {
+            await File.WriteAllTextAsync(Path.Combine(unavailable, "unrelated.mkv"), "keep", Ct);
+        }
+
+        using var response = await _http.GetAsync(
+            "/sabnzbd/one/api?mode=history&apikey=test-key",
+            Ct
+        );
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
+        Assert.DoesNotContain(
+            ".proxyarr-unavailable",
+            await response.Content.ReadAsStringAsync(Ct)
+        );
+        Assert.True(File.Exists(Path.Combine(Release, "Release α.mkv")));
+        Assert.False(Directory.Exists(staged));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Ready_storage_does_not_follow_replaced_paths(bool replaceParent)
+    {
+        _storage += "/Release α.mkv";
+        History();
+        await Add("one");
+        var staged = await Storage("one");
+        var original = Path.Combine(Release, "Release α.mkv");
+        if (replaceParent)
+        {
+            var wrapper = Path.GetDirectoryName(staged)!;
+            Directory.Delete(wrapper, recursive: true);
+            Directory.CreateSymbolicLink(wrapper, Release);
+        }
+        else
+        {
+            File.Delete(staged);
+            File.CreateSymbolicLink(staged, original);
+        }
+
+        using var response = await _http.GetAsync(
+            "/sabnzbd/one/api?mode=history&apikey=test-key",
+            Ct
+        );
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
+        Assert.DoesNotContain("/downloads", await response.Content.ReadAsStringAsync(Ct));
+        Assert.True(File.Exists(original));
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
     public async Task File_history_storage_prunes_only_the_empty_named_release_folder(
         bool otherFiles,
         bool restartBeforeDelete
@@ -397,10 +522,11 @@ public sealed class SabnzbdStagingTests : IDisposable
         Assert.Equal(first, await Storage("one"));
         Assert.False(File.Exists(Path.Combine(first, "Release α.mkv")));
         Directory.Delete(first, true);
-        Assert.Equal(first, await Storage("one"));
-        Assert.False(Directory.Exists(first));
+        var unavailable = await Storage("one");
+        Assert.Empty(Directory.GetFileSystemEntries(unavailable));
         await Add("one");
-        Assert.Equal(first, await Storage("one"));
+        Assert.Equal(unavailable, await Storage("one"));
+        Assert.False(Directory.Exists(first));
     }
 
     [Fact]
@@ -1119,6 +1245,11 @@ public sealed class SabnzbdStagingTests : IDisposable
         public bool Recover(string root, StagingView view, string owner) =>
             _real.Recover(root, view, owner);
 
+        public bool StorageExists(string root, StagingView view) => _real.StorageExists(root, view);
+
+        public void EnsureEmptyDirectory(string root, string relativePath) =>
+            _real.EnsureEmptyDirectory(root, relativePath);
+
         public void Prepare(
             string root,
             StagingView view,
@@ -1216,10 +1347,12 @@ public sealed class SabnzbdStagingTests : IDisposable
             await _http.GetStringAsync($"/sabnzbd/{instance}/api?mode={mode}&apikey=test-key", Ct)
         )!;
 
+    private async Task<string> ReportedStorage(string instance) =>
+        (await Json(instance, "history"))["history"]!["slots"]![0]!["storage"]!.GetValue<string>();
+
     private async Task<string> Storage(string instance)
     {
-        var json = await Json(instance, "history");
-        var path = json["history"]!["slots"]![0]!["storage"]!.GetValue<string>();
+        var path = await ReportedStorage(instance);
         Assert.StartsWith("/reported/staging/", path);
         return Staging + path["/reported/staging".Length..];
     }

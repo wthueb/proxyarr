@@ -40,6 +40,8 @@ public interface IStagingFileSystem
         CancellationToken ct
     );
     bool Recover(string root, StagingView view, string owner);
+    bool StorageExists(string root, StagingView view);
+    void EnsureEmptyDirectory(string root, string relativePath);
     void Cleanup(string root, StagingView view, string owner);
 }
 
@@ -288,6 +290,24 @@ public sealed class StagingFileSystem : IStagingFileSystem
         return true;
     }
 
+    public bool StorageExists(string root, StagingView view)
+    {
+        var storage = StagingPaths.Absolute($"{root}/{view.RelativePath}/{view.StorageSuffix}");
+        using var parent = UnixDirectory.OpenOptional(Path.GetDirectoryName(storage)!);
+        return parent?.RegularEntryExists(Path.GetFileName(storage)) == true;
+    }
+
+    public void EnsureEmptyDirectory(string root, string relativePath)
+    {
+        using var staging = UnixDirectory.Open(root);
+        using var parent = staging.RelativeParent(relativePath);
+        using var directory = parent.Child(Path.GetFileName(relativePath), create: true);
+        if (directory.Names().Count != 0)
+        {
+            throw new IOException("The staging fallback directory is not empty.");
+        }
+    }
+
     public void Cleanup(string root, StagingView view, string owner)
     {
         using var staging = UnixDirectory.Open(root);
@@ -455,14 +475,15 @@ internal sealed class UnixDirectory : IDisposable
         {
             foreach (var part in path.Split('/', StringSplitOptions.RemoveEmptyEntries))
             {
-                if (allowMissing && !current.Exists(part))
+                var child = allowMissing
+                    ? current.OpenChild(part, allowMissing: true)
+                    : current.Child(part, create);
+                current.Dispose();
+                if (child is null)
                 {
-                    current.Dispose();
                     return null;
                 }
 
-                var child = current.Child(part, create);
-                current.Dispose();
                 current = child;
             }
 
@@ -518,7 +539,15 @@ internal sealed class UnixDirectory : IDisposable
             }
         }
 
-        return new UnixDirectory(Native.openat(Fd, name, DirectoryFlag | NoFollow | CloseExec, 0));
+        return OpenChild(name, allowMissing: false)!;
+    }
+
+    private UnixDirectory? OpenChild(string name, bool allowMissing)
+    {
+        var fd = Native.openat(Fd, name, DirectoryFlag | NoFollow | CloseExec, 0);
+        return fd < 0 && allowMissing && Marshal.GetLastPInvokeError() == Missing
+            ? null
+            : new UnixDirectory(fd);
     }
 
     public UnixDirectory CreateChild(string name) => CreateChild(name, 0x1ed);
@@ -602,14 +631,31 @@ internal sealed class UnixDirectory : IDisposable
         throw Error("Cannot inspect staging entry");
     }
 
+    public bool RegularEntryExists(string name)
+    {
+        using var handle = OpenEntry(name, allowMissing: true);
+        if (handle is null)
+        {
+            return false;
+        }
+
+        _ = IsDirectory(handle);
+        return true;
+    }
+
     public bool IsDirectory(string name)
     {
         using var handle = OpenEntry(name);
+        return IsDirectory(handle);
+    }
+
+    private static bool IsDirectory(SafeFileHandle handle)
+    {
         var (type, _) = Stat(handle);
         if (type is not (0x8000 or 0x4000))
         {
             throw new IOException(
-                "Source contains a nonregular file (symlink, device, socket or FIFO)."
+                "Source or staging path contains a nonregular file (symlink, device, socket or FIFO)."
             );
         }
 
@@ -657,11 +703,18 @@ internal sealed class UnixDirectory : IDisposable
         return identity;
     }
 
-    private SafeFileHandle OpenEntry(string name)
+    private SafeFileHandle OpenEntry(string name) => OpenEntry(name, allowMissing: false)!;
+
+    private SafeFileHandle? OpenEntry(string name, bool allowMissing)
     {
         var fd = Native.openat(Fd, name, NoFollow | CloseExec | NonBlock, 0);
         if (fd < 0)
         {
+            if (allowMissing && Marshal.GetLastPInvokeError() == Missing)
+            {
+                return null;
+            }
+
             throw Error("Cannot open source/staging entry without following links");
         }
 

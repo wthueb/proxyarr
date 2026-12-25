@@ -216,7 +216,7 @@ public sealed class SabnzbdStagingService(
         var view = await store.FindViewAsync(job, claim, ct);
         if (view?.State == StagingViewState.Ready)
         {
-            return ReportedPath(instance, view, title);
+            return AvailableStorage(instance, view, title);
         }
 
         if (view is not null && view.State != StagingViewState.Preparing)
@@ -234,7 +234,7 @@ public sealed class SabnzbdStagingService(
             {
                 view.State = StagingViewState.Ready;
                 await store.SaveViewAsync(view, CancellationToken.None);
-                return ReportedPath(instance, view, title);
+                return AvailableStorage(instance, view, title);
             }
 
             if (view is not null)
@@ -534,15 +534,37 @@ public sealed class SabnzbdStagingService(
 
     private string Owner(ClientInstanceConfig instance) => _owners[instance.UpstreamName];
 
+    private string AvailableStorage(ClientInstanceConfig instance, StagingView view, string title)
+    {
+        var path = ReportedPath(instance, view, title);
+        var root = instance.Staging!.LocalRoot;
+        if (filesystem.StorageExists(root, view))
+        {
+            return path;
+        }
+
+        var scope = Namespace(instance);
+        var unavailable = ReportedPath(instance, scope, ".proxyarr-unavailable", title);
+        filesystem.EnsureEmptyDirectory(root, scope + "/.proxyarr-unavailable");
+        return unavailable;
+    }
+
     private static string ReportedPath(
         ClientInstanceConfig instance,
         StagingView view,
+        string title
+    ) => ReportedPath(instance, view.RelativePath, view.StorageSuffix, title);
+
+    private static string ReportedPath(
+        ClientInstanceConfig instance,
+        string parent,
+        string suffix,
         string title
     )
     {
         var staging = instance.Staging!;
         if (
-            (staging.ReportedRoot + "/" + staging.LocalRoot + "/" + view.RelativePath)
+            (staging.ReportedRoot + "/" + staging.LocalRoot + "/" + parent)
                 .Split('/')
                 .Contains(title, StringComparer.Ordinal)
         )
@@ -552,7 +574,7 @@ public sealed class SabnzbdStagingService(
             );
         }
 
-        return $"{staging.ReportedRoot}/{view.RelativePath}/{view.StorageSuffix}";
+        return $"{staging.ReportedRoot}/{parent}/{suffix}";
     }
 
     public static string JobLock(Job job) => $"{job.GroupKey}|{job.ContentKey}";

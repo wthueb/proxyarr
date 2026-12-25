@@ -38,7 +38,19 @@ public sealed class SabnzbdStagingImportTests(StagingImportImageFixture image)
     [Fact]
     public Task Radarr_normal_import_and_cleanup_smoke() => RunWithStorageAsync("one", movie: true);
 
-    private async Task RunWithStorageAsync(string first, bool movie)
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task Sonarr_manual_and_automatic_import_handle_a_consumed_incomplete_pack(
+        bool fileStorage
+    ) => RunWithStorageAsync("one", movie: false, incompletePack: true, fileStorage: fileStorage);
+
+    private async Task RunWithStorageAsync(
+        string first,
+        bool movie,
+        bool incompletePack = false,
+        bool fileStorage = true
+    )
     {
         Assert.SkipWhen(image.SkipReason is not null, image.SkipReason ?? "Docker unavailable");
         var root = Path.Combine(
@@ -49,7 +61,7 @@ public sealed class SabnzbdStagingImportTests(StagingImportImageFixture image)
         var failed = false;
         try
         {
-            await RunAsync(root, first, movie);
+            await RunAsync(root, first, movie, incompletePack, fileStorage);
         }
         catch
         {
@@ -70,12 +82,19 @@ public sealed class SabnzbdStagingImportTests(StagingImportImageFixture image)
         }
     }
 
-    private async Task RunAsync(string root, string first, bool movie)
+    private async Task RunAsync(
+        string root,
+        string first,
+        bool movie,
+        bool incompletePack,
+        bool fileStorage
+    )
     {
         var hostUid = OperatingSystem.IsLinux() ? GetEffectiveUserId() : 0;
         var (uid, gid) = hostUid == 0 ? (1000u, 1000u) : (hostUid, GetEffectiveGroupId());
         var containerUser = $"{uid}:{gid}";
         var title = movie ? "Proxyarr.Fixture.2020.1080p.WEB-DL-TEST" : Title;
+        var release = incompletePack ? "Proxyarr.Fixture.S01.1080p.WEB-DL-TEST" : title;
         using var sab = WireMockServer.Start();
         await TestcontainersSettings.ExposeHostPortsAsync((ushort)sab.Port);
         await using INetwork network = new NetworkBuilder().Build();
@@ -83,7 +102,7 @@ public sealed class SabnzbdStagingImportTests(StagingImportImageFixture image)
         foreach (
             var dir in new[]
             {
-                "completed/" + title,
+                "completed/" + release,
                 "staging",
                 "proxy",
                 "one",
@@ -141,14 +160,14 @@ public sealed class SabnzbdStagingImportTests(StagingImportImageFixture image)
                     "mpeg4",
                     "-c:a",
                     "aac",
-                    $"/data/completed/{title}/{title}.mkv",
+                    $"/data/completed/{release}/{title}.mkv",
                 ],
                 Ct
             );
             Assert.True(generated.ExitCode == 0, generated.Stderr);
         }
 
-        var source = root + $"/completed/{title}/{title}.mkv";
+        var source = root + $"/completed/{release}/{title}.mkv";
         var originalBytes = await File.ReadAllBytesAsync(source, Ct);
         var sabDeleted = false;
         sab.Given(Request.Create().WithPath("/api"))
@@ -170,10 +189,12 @@ public sealed class SabnzbdStagingImportTests(StagingImportImageFixture image)
                     new JsonObject
                     {
                         ["nzo_id"] = "fixture-job",
-                        ["name"] = title,
+                        ["name"] = release,
                         ["category"] = "tv",
                         ["status"] = "Completed",
-                        ["storage"] = $"/sab/completed/{title}/{title}.mkv",
+                        ["storage"] = fileStorage
+                            ? $"/sab/completed/{release}/{title}.mkv"
+                            : $"/sab/completed/{release}",
                         ["bytes"] = originalBytes.Length,
                         ["downloaded"] = originalBytes.Length,
                         ["completed"] = DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
@@ -248,10 +269,7 @@ public sealed class SabnzbdStagingImportTests(StagingImportImageFixture image)
             )
             .Build();
         await proxy.StartAsync(Ct);
-        using var proxyHttp = new HttpClient
-        {
-            BaseAddress = new Uri($"http://127.0.0.1:{proxy.GetMappedPublicPort(8484)}"),
-        };
+        using var proxyHttp = ProxyHttp(proxy);
         foreach (var instance in new[] { "one", "two" })
         {
             using var nzb = new MultipartFormDataContent
@@ -280,7 +298,7 @@ public sealed class SabnzbdStagingImportTests(StagingImportImageFixture image)
         {
             await Task.WhenAll(one.StartAsync(Ct), two.StartAsync(Ct));
             await Task.WhenAll(one.StopAsync(Ct), two.StopAsync(Ct));
-            SeedArr(root, "one", movie);
+            SeedArr(root, "one", movie, incompletePack);
             SeedArr(root, "two", movie);
             await Task.WhenAll(one.StartAsync(Ct), two.StartAsync(Ct));
             using var oneHttp = ArrHttp(one, movie);
@@ -288,6 +306,26 @@ public sealed class SabnzbdStagingImportTests(StagingImportImageFixture image)
             var firstHttp = first == "one" ? oneHttp : twoHttp;
             var secondHttp = first == "one" ? twoHttp : oneHttp;
             var second = first == "one" ? "two" : "one";
+            if (incompletePack)
+            {
+                await CheckConsumedPackAsync(root, proxyHttp, firstHttp, secondHttp, proxy);
+                Assert.False(sabDeleted);
+                Assert.Equal(originalBytes, await File.ReadAllBytesAsync(source, Ct));
+                foreach (var instance in new[] { "one", "two" })
+                {
+                    var file = Assert.Single(
+                        Directory.GetFiles(
+                            root + "/library-" + instance,
+                            "*.mkv",
+                            SearchOption.AllDirectories
+                        )
+                    );
+                    Assert.Equal(originalBytes, await File.ReadAllBytesAsync(file, Ct));
+                }
+
+                return;
+            }
+
             await ImportAsync(firstHttp, movie);
             await PollAsync(
                 async () =>
@@ -361,6 +399,81 @@ public sealed class SabnzbdStagingImportTests(StagingImportImageFixture image)
         }
     }
 
+    private static async Task CheckConsumedPackAsync(
+        string root,
+        HttpClient proxyHttp,
+        HttpClient firstHttp,
+        HttpClient secondHttp,
+        IContainer proxy
+    )
+    {
+        const string history = $"/sabnzbd/one/api?mode=history&apikey={Key}";
+        var listing = (await proxyHttp.GetFromJsonAsync<JsonObject>(history, Ct))!;
+        var originalPath = listing["history"]!["slots"]![0]!["storage"]!.GetValue<string>();
+        Assert.StartsWith("/data/staging/", originalPath);
+        Assert.True(Path.Exists(root + originalPath["/data".Length..]));
+
+        await EnableClientAsync(firstHttp);
+        await RefreshAndWaitAsync(firstHttp);
+        var episodes = (await firstHttp.GetFromJsonAsync<JsonArray>("episode?seriesId=1", Ct))!;
+        Assert.True(
+            episodes.Single(episode => episode!["episodeNumber"]!.GetValue<int>() == 1)![
+                "hasFile"
+            ]!.GetValue<bool>()
+        );
+        Assert.False(
+            episodes.Single(episode => episode!["episodeNumber"]!.GetValue<int>() == 2)![
+                "hasFile"
+            ]!.GetValue<bool>()
+        );
+        Assert.False(Path.Exists(root + originalPath["/data".Length..]));
+
+        await proxy.StopAsync(Ct);
+        await proxy.StartAsync(Ct);
+        await RefreshAndWaitAsync(firstHttp);
+        var queue = (await firstHttp.GetFromJsonAsync<JsonObject>("queue", Ct))!;
+        var records = queue["records"]!.AsArray();
+        Assert.Equal(2, records.Count);
+        var downloadId = Assert.Single(
+            records.Select(item => item!["downloadId"]!.GetValue<string>()).Distinct()
+        );
+        using var manual = await firstHttp.GetAsync(
+            $"manualimport?downloadId={Uri.EscapeDataString(downloadId)}&filterExistingFiles=true",
+            Ct
+        );
+        var body = await manual.Content.ReadAsStringAsync(Ct);
+        Assert.True(
+            manual.IsSuccessStatusCode,
+            $"Manual Import returned {manual.StatusCode}: {body}"
+        );
+        Assert.Empty(JsonNode.Parse(body)!.AsArray());
+
+        using var restartedProxyHttp = ProxyHttp(proxy);
+        listing = (await restartedProxyHttp.GetFromJsonAsync<JsonObject>(history, Ct))!;
+        var item = Assert.Single(listing["history"]!["slots"]!.AsArray())!;
+        var path = item["storage"]!.GetValue<string>();
+        Assert.StartsWith("/data/staging/", path);
+        Assert.NotEqual(originalPath, path);
+        Assert.Empty(Directory.GetFileSystemEntries(root + path["/data".Length..]));
+        var importLog = await File.ReadAllTextAsync(root + "/one/logs/sonarr.debug.txt", Ct);
+        Assert.Contains($"Processing path: {path}", importLog);
+        Assert.DoesNotContain(
+            $"Import failed, path does not exist or is not accessible by Sonarr: {path}",
+            importLog
+        );
+        Assert.DoesNotContain(
+            $"Import failed, path does not exist or is not accessible by Sonarr: {originalPath}",
+            importLog
+        );
+        Assert.All(
+            records,
+            record => Assert.Equal("warning", record!["trackedDownloadStatus"]!.GetValue<string>())
+        );
+        Assert.False(Path.Exists(root + originalPath["/data".Length..]));
+
+        await ImportAsync(secondHttp, movie: false);
+    }
+
     private static IContainer Arr(
         string root,
         string instance,
@@ -394,7 +507,12 @@ public sealed class SabnzbdStagingImportTests(StagingImportImageFixture image)
     }
 
     /// <summary>Seeds only offline series/episode metadata; imports still run through normal completed-download monitoring.</summary>
-    private static void SeedArr(string root, string instance, bool movie)
+    private static void SeedArr(
+        string root,
+        string instance,
+        bool movie,
+        bool incompletePack = false
+    )
     {
         using var db = new SqliteConnection(
             $"Data Source={root}/{instance}/{(movie ? "radarr" : "sonarr")}.db"
@@ -436,9 +554,21 @@ public sealed class SabnzbdStagingImportTests(StagingImportImageFixture image)
                 """;
         }
 
+        if (incompletePack)
+        {
+            command.CommandText += """
+
+                INSERT INTO Episodes (Id,SeriesId,SeasonNumber,EpisodeNumber,Title,EpisodeFileId,Monitored,AirDateUtc,AirDate,UnverifiedSceneNumbering,Runtime,Images)
+                VALUES (2,1,1,2,'Missing Episode',0,1,'2020-01-08','2020-01-08',0,3,'[]');
+                """;
+        }
+
         command.Parameters.AddWithValue("$settings", settings);
         command.ExecuteNonQuery();
     }
+
+    private static HttpClient ProxyHttp(IContainer proxy) =>
+        new() { BaseAddress = new Uri($"http://127.0.0.1:{proxy.GetMappedPublicPort(8484)}") };
 
     private static HttpClient ArrHttp(IContainer container, bool movie)
     {
@@ -452,7 +582,7 @@ public sealed class SabnzbdStagingImportTests(StagingImportImageFixture image)
         return http;
     }
 
-    private static async Task ImportAsync(HttpClient http, bool movie)
+    private static async Task EnableClientAsync(HttpClient http)
     {
         var client = (await http.GetFromJsonAsync<JsonArray>("downloadclient", Ct))!
             .Single()!
@@ -460,6 +590,11 @@ public sealed class SabnzbdStagingImportTests(StagingImportImageFixture image)
         client["enable"] = true;
         var response = await http.PutAsJsonAsync("downloadclient/1?forceSave=true", client, Ct);
         Assert.True(response.IsSuccessStatusCode, await response.Content.ReadAsStringAsync(Ct));
+    }
+
+    private static async Task ImportAsync(HttpClient http, bool movie)
+    {
+        await EnableClientAsync(http);
         await PollAsync(
             async () =>
             {
@@ -482,14 +617,28 @@ public sealed class SabnzbdStagingImportTests(StagingImportImageFixture image)
         );
     }
 
-    private static async Task TriggerAsync(HttpClient http)
+    private static async Task RefreshAndWaitAsync(HttpClient http)
     {
-        var response = await http.PostAsJsonAsync(
+        var id = await TriggerAsync(http);
+        await PollAsync(
+            async () =>
+            {
+                var command = (await http.GetFromJsonAsync<JsonObject>($"command/{id}", Ct))!;
+                return command["status"]!.GetValue<string>() == "completed";
+            },
+            $"Sonarr refresh command {id} did not complete"
+        );
+    }
+
+    private static async Task<int> TriggerAsync(HttpClient http)
+    {
+        using var response = await http.PostAsJsonAsync(
             "command",
             new { name = "RefreshMonitoredDownloads" },
             Ct
         );
         response.EnsureSuccessStatusCode();
+        return (await response.Content.ReadFromJsonAsync<JsonObject>(Ct))!["id"]!.GetValue<int>();
     }
 
     private static async Task PollAsync(Func<Task<bool>> check, string failure)
