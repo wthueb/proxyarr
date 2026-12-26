@@ -508,7 +508,7 @@ public sealed class SabnzbdStagingImportTests(StagingImportImageFixture image)
         );
         return new ContainerBuilder(
             movie
-                ? "linuxserver/radarr:version-6.4.4.10685"
+                ? "linuxserver/radarr:version-7.1.2.11103"
                 : "linuxserver/sonarr:version-4.0.20.3014"
         )
             .WithNetwork(network)

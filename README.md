@@ -12,7 +12,7 @@ use. Other versions may work, but they are not tested against by me.
 
 | Component   | Version      | API                        |
 | ----------- | ------------ | -------------------------- |
-| Radarr      | 7.0.3.10918  | qBittorrent and SABnzbd    |
+| Radarr      | 7.1.2.11103  | qBittorrent and SABnzbd    |
 | Sonarr      | 4.0.20.3014  | qBittorrent and SABnzbd    |
 | qBittorrent | 5.2.4        | Web API v2 (2.15.1)        |
 | SABnzbd     | 5.2.0        | `/api` with `mode=` params |
@@ -42,7 +42,7 @@ mappings.
 
 ### Proxied endpoints
 
-qBittorrent (mirrors Radarr 7.0.3.10918 and Sonarr 4.0.20.3014
+qBittorrent (mirrors Radarr 7.1.2.11103 and Sonarr 4.0.20.3014
 `QBittorrentProxyV2`):
 
 | Method | Endpoint                          |
@@ -63,7 +63,7 @@ qBittorrent (mirrors Radarr 7.0.3.10918 and Sonarr 4.0.20.3014
 | POST   | `/api/v2/torrents/topPrio`        |
 | POST   | `/api/v2/torrents/setForceStart`  |
 
-SABnzbd — `GET|POST /api` with these `mode` values (mirrors Radarr 7.0.3.10918 and
+SABnzbd — `GET|POST /api` with these `mode` values (mirrors Radarr 7.1.2.11103 and
 Sonarr 4.0.20.3014 `SabnzbdProxy`): `addfile`, `version`, `get_config`, `fullstatus`, `queue`,
 `history`, `retry`.
 
@@ -343,7 +343,7 @@ Tests require the .NET 11 SDK and use Microsoft.Testing.Platform; run everything
 
 Staging coverage also includes real filesystem hardlinks, schema upgrades, publication/restart
 recovery and fail-closed responses. Docker tests drive normal imports through two Sonarr
-4.0.20.3014 containers in both orders across a Proxyarr restart, plus a Radarr 6.4.4.10685 smoke
+4.0.20.3014 containers in both orders across a Proxyarr restart, plus a Radarr 7.1.2.11103 smoke
 case, with generated media and a controlled SABnzbd history fixture. Separate tests cover
 root/config/fullstatus and paused queues on SABnzbd 5.0.4, 5.1.3, and 5.2.0, plus final deletion
 of a seeded completed job on 5.2.0. They do not cover live NNTP downloads or unpacking.
